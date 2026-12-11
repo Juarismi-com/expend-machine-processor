@@ -46,6 +46,39 @@ La fila/columna de cada slot (pines BCM de los reles) se configura en el admin
 
 En el kiosko: menu "Configuración GPIO" (ver, sincronizar ahora y probar).
 
+### Despacho forzado (ignora el sensor)
+En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el producto, o hasta
+`ESPIRAL_TIEMPO_SEGUNDOS`. Si el sensor queda tapado o detectando todo el tiempo, la espiral corta
+al instante y el producto no sale. Para esos casos un tecnico puede forzar el despacho de un slot:
+la espiral gira los segundos indicados **sin mirar el sensor**.
+
+Casos de uso: producto trabado, cliente que pago y no recibio, prueba de un slot con el sensor fallando.
+
+`POST /slots/<slot_num>/forzar` (requiere `Authorization: Bearer <AUTH_TOKEN>` de `env.py`)
+
+Body (todo opcional):
+| campo | default | descripcion |
+|---|---|---|
+| `segundos` | `2` | tiempo que gira la espiral (mayor a 0, maximo 2) |
+| `descontar_stock` | `true` | descuenta 1 del stock local (llega a la api en el proximo sync) |
+| `motivo` | `"sin motivo"` | queda en el log del processor |
+
+```sh
+$ curl -X POST http://<ip-maquina>:5001/slots/3/forzar \
+    -H "Authorization: Bearer <AUTH_TOKEN>" -H "Content-Type: application/json" \
+    -d '{"motivo": "cliente pago y no salio el producto"}'
+# {"status": "ok", "slot_num": 3, "segundos": 2, "stock_descontado": true, "motivo": "..."}
+```
+
+- **No registra venta**: no aparece en `ventas_locales` ni en la api. Queda solo en el log
+  (`WARNING ... Despacho forzado slot=... motivo=...`).
+- Si el slot ya estaba en 0, despacha igual y responde `stock_descontado: false`.
+- Sin el sensor no hay forma de saber si el producto cayo: cuantos caen depende de `segundos`.
+  Por eso el maximo es 2 segundos, para no soltar 2 productos de una vez;
+  si no cayo, se repite la llamada. Cada llamada descuenta stock si `descontar_stock` es true.
+- Errores: `401` token invalido, `400` segundos fuera de rango, `404` slot no sincronizado,
+  `409` slot sin fila/columna.
+
 ### Ventas locales
 La venta se registra y ejecuta completa en la maquina (tabla `ventas_locales`), sin llamar a la api:
 1. `POST /vending/ {slot_num}` valida stock/producto/precio locales y crea la venta `P`.

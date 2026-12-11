@@ -49,7 +49,8 @@ def active_slot(pin1, pin2):
         GPIO.cleanup()
 
 
-def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5):
+def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, ignorar_sensor=False):
+    """ignorar_sensor: gira el tiempo_maximo completo sin cortar por el sensor (despacho forzado)"""
     pin_sensor = PIN_INTRARROJO     # Sensor infrarrojo de movimiento
 
     try:
@@ -81,7 +82,7 @@ def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5):
             else:
                 lecturas_consecutivas = 0
 
-            if lecturas_consecutivas >= umbral_confirmacion:
+            if not ignorar_sensor and lecturas_consecutivas >= umbral_confirmacion:
                 print("Sensor activado (movimiento detectado). Cancelando proceso.")
                 break
 
@@ -104,10 +105,11 @@ def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5):
         GPIO.cleanup()
 
 
-def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20):
+def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20, ignorar_sensor=False):
     """
     Activa dos relés para expendio y monitoriza sensor en pin definido.
     Si el sensor infrarrojo detecta presencia, se interrumpe el proceso.
+    Con ignorar_sensor gira el tiempo_maximo completo sin cortar por el sensor (despacho forzado).
     """
     pin_sensor = PIN_INTRARROJO
 
@@ -131,7 +133,7 @@ def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20):
             sensor_estado = GPIO.input(pin_sensor)
             logger.debug(f"Sensor (pin {pin_sensor}) estado: {sensor_estado}")
 
-            if sensor_estado == GPIO.LOW:
+            if not ignorar_sensor and sensor_estado == GPIO.LOW:
                 logger.info("Movimiento detectado por el sensor. Interrumpiendo expendio.")
                 break
 
