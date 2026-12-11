@@ -46,36 +46,47 @@ La fila/columna de cada slot (pines BCM de los reles) se configura en el admin
 
 En el kiosko: menu "Configuración GPIO" (ver, sincronizar ahora y probar).
 
-### Despacho forzado (ignora el sensor)
+### Despacho forzado (destrabar un producto atascado)
 En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el producto, o hasta
-`ESPIRAL_TIEMPO_SEGUNDOS`. Si el sensor queda tapado o detectando todo el tiempo, la espiral corta
-al instante y el producto no sale. Para esos casos un tecnico puede forzar el despacho de un slot:
-la espiral gira los segundos indicados **sin mirar el sensor**.
-
-Casos de uso: producto trabado, cliente que pago y no recibio, prueba de un slot con el sensor fallando.
+`ESPIRAL_TIEMPO_SEGUNDOS`. Si el producto queda atascado (en la espiral o tapando el sensor), un
+tecnico puede forzar un giro corto del slot para que caiga.
 
 `POST /slots/<slot_num>/forzar` (requiere `Authorization: Bearer <AUTH_TOKEN>` de `env.py`)
+
+Como decide cuando cortar:
+1. Antes de girar lee el sensor ~0,1 s.
+2. **Sensor libre**: gira hasta que detecta la caida (corta ahi, no suelta otro) o hasta `segundos`.
+3. **Sensor tapado** (ej. por el mismo producto atascado): lo ignora y gira los `segundos` completos.
 
 Body (todo opcional):
 | campo | default | descripcion |
 |---|---|---|
-| `segundos` | `2` | tiempo que gira la espiral (mayor a 0, maximo 2) |
-| `descontar_stock` | `true` | descuenta 1 del stock local (llega a la api en el proximo sync) |
+| `segundos` | `2` | tiempo maximo de giro (mayor a 0, maximo 2) |
+| `descontar_stock` | `false` | descuenta 1 del stock local (llega a la api en el proximo sync) |
 | `motivo` | `"sin motivo"` | queda en el log del processor |
+
+`descontar_stock` es `false` por defecto porque el producto atascado ya se desconto en la venta
+original. Usar `true` solo si se despacha un producto que no tuvo venta (regalo, prueba).
 
 ```sh
 $ curl -X POST http://<ip-maquina>:5001/slots/3/forzar \
     -H "Authorization: Bearer <AUTH_TOKEN>" -H "Content-Type: application/json" \
-    -d '{"motivo": "cliente pago y no salio el producto"}'
-# {"status": "ok", "slot_num": 3, "segundos": 2, "stock_descontado": true, "motivo": "..."}
+    -d '{"motivo": "producto atascado, cliente pago y no salio"}'
+# {"status": "ok", "slot_num": 3, "segundos": 2, "detectado": true, "sensor_bloqueado": false,
+#  "sensor_liberado": false, "stock_descontado": false, "motivo": "..."}
 ```
 
+Como leer la respuesta:
+| respuesta | significado | que hacer |
+|---|---|---|
+| `detectado: true` | el sensor vio caer el producto | listo |
+| `detectado: false` | sensor libre y no vio caer nada | repetir (o revisar la espiral) |
+| `detectado: null`, `sensor_liberado: true` | estaba tapado y se destapo mientras giraba: lo mas probable es que el atascado cayo | verificar y no repetir sin mirar |
+| `detectado: null`, `sensor_liberado: false` | sigue tapado, no se puede saber si cayo | revisar fisicamente antes de repetir |
+
 - **No registra venta**: no aparece en `ventas_locales` ni en la api. Queda solo en el log
-  (`WARNING ... Despacho forzado slot=... motivo=...`).
-- Si el slot ya estaba en 0, despacha igual y responde `stock_descontado: false`.
-- Sin el sensor no hay forma de saber si el producto cayo: cuantos caen depende de `segundos`.
-  Por eso el maximo es 2 segundos, para no soltar 2 productos de una vez;
-  si no cayo, se repite la llamada. Cada llamada descuenta stock si `descontar_stock` es true.
+  (`WARNING ... Despacho forzado slot=... motivo=...` y el resultado del sensor).
+- El maximo de 2 segundos es para no soltar 2 productos de una vez; si no cayo, se repite.
 - Errores: `401` token invalido, `400` segundos fuera de rango, `404` slot no sincronizado,
   `409` slot sin fila/columna.
 

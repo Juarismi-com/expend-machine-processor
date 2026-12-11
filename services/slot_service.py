@@ -49,9 +49,64 @@ def active_slot(pin1, pin2):
         GPIO.cleanup()
 
 
-def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, ignorar_sensor=False):
-    """ignorar_sensor: gira el tiempo_maximo completo sin cortar por el sensor (despacho forzado)"""
+# Lecturas del sensor antes de girar para saber si ya esta tapado (10 ms cada una)
+LECTURAS_SENSOR_INICIAL = 10
+
+
+def _sensor_bloqueado(detecta):
+    """True si el sensor marca deteccion en todas las lecturas antes de girar la espiral."""
+    for _ in range(LECTURAS_SENSOR_INICIAL):
+        if not detecta():
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def _girar(detecta, umbral, tiempo_maximo, sensor_bloqueado):
+    """Gira hasta que el sensor detecta la caida (umbral lecturas seguidas) o hasta tiempo_maximo.
+
+    Con el sensor bloqueado no corta por el sensor: gira el tiempo completo.
+    Retorna (detectado, sensor_liberado).
+    """
+    tiempo_inicio = time.time()
+    lecturas_consecutivas = 0
+    sensor_liberado = False
+
+    while True:
+        if detecta():
+            lecturas_consecutivas += 1
+        else:
+            lecturas_consecutivas = 0
+            sensor_liberado = sensor_bloqueado
+
+        if not sensor_bloqueado and lecturas_consecutivas >= umbral:
+            logger.info("Sensor detecto la caida. Interrumpiendo expendio.")
+            return True, False
+
+        if time.time() - tiempo_inicio >= tiempo_maximo:
+            logger.info("Tiempo maximo de %s segundos alcanzado. Finalizando expendio.", tiempo_maximo)
+            return False, sensor_liberado
+
+        time.sleep(0.01)
+
+
+def _resultado(detectado, sensor_bloqueado, sensor_liberado):
+    """detectado es None cuando el sensor estaba bloqueado (no se puede saber si cayo)."""
+    return {
+        "detectado": None if sensor_bloqueado else detectado,
+        "sensor_bloqueado": sensor_bloqueado,
+        "sensor_liberado": sensor_liberado,
+    }
+
+
+def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, forzado=False):
+    """Gira la espiral hasta que el sensor detecta la caida o hasta tiempo_maximo.
+
+    forzado: si el sensor ya esta tapado al arrancar, lo ignora y gira el tiempo completo
+    (despacho forzado de un producto atascado). Retorna el dict de _resultado.
+    """
     pin_sensor = PIN_INTRARROJO     # Sensor infrarrojo de movimiento
+    detectado, sensor_bloqueado, sensor_liberado = False, False, False
 
     try:
         GPIO.setmode(GPIO.BCM)
@@ -62,35 +117,23 @@ def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, ignorar_sens
         GPIO.setup(pin_columna, GPIO.OUT, initial=GPIO.HIGH)
         GPIO.setup(pin_sensor, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
 
+        def detecta():
+            return bool(GPIO.input(pin_sensor))
+
         # Leer estado inicial del sensor antes de activar relés
-        print(f"Estado inicial del sensor (pin {pin_sensor}): {GPIO.input(pin_sensor)}")
-        time.sleep(0.1)  # Breve espera para estabilizar
+        if forzado:
+            sensor_bloqueado = _sensor_bloqueado(detecta)
+            logger.warning("Despacho forzado: sensor %s", "bloqueado, se ignora" if sensor_bloqueado else "libre")
+        else:
+            print(f"Estado inicial del sensor (pin {pin_sensor}): {GPIO.input(pin_sensor)}")
+            time.sleep(0.1)  # Breve espera para estabilizar
 
         # Activar relés (LOW activa en la mayoría de módulos)
         GPIO.output(pin_fila, GPIO.LOW)
         GPIO.output(pin_columna, GPIO.LOW)
 
         print(f"Expedición en proceso, monitoreando sensor en pin {pin_sensor} por {tiempo_maximo} segundos...")
-
-        tiempo_inicio = time.time()
-        lecturas_consecutivas = 0
-        umbral_confirmacion = 5
-
-        while True:
-            if GPIO.input(pin_sensor):
-                lecturas_consecutivas += 1
-            else:
-                lecturas_consecutivas = 0
-
-            if not ignorar_sensor and lecturas_consecutivas >= umbral_confirmacion:
-                print("Sensor activado (movimiento detectado). Cancelando proceso.")
-                break
-
-            if time.time() - tiempo_inicio >= tiempo_maximo:
-                print(f"Tiempo máximo de {tiempo_maximo} segundos alcanzado. Terminando expendio.")
-                break
-
-            time.sleep(0.01)
+        detectado, sensor_liberado = _girar(detecta, 5, tiempo_maximo, sensor_bloqueado)
 
     except RuntimeError as e:
         print("\nError en el proceso.")
@@ -104,44 +147,42 @@ def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, ignorar_sens
         print("Proceso finalizado, relés desactivados.")
         GPIO.cleanup()
 
+    return _resultado(detectado, sensor_bloqueado, sensor_liberado)
 
-def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20, ignorar_sensor=False):
+
+def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20, forzado=False):
     """
     Activa dos relés para expendio y monitoriza sensor en pin definido.
     Si el sensor infrarrojo detecta presencia, se interrumpe el proceso.
-    Con ignorar_sensor gira el tiempo_maximo completo sin cortar por el sensor (despacho forzado).
+    forzado: si el sensor ya esta tapado al arrancar, lo ignora y gira el tiempo completo
+    (despacho forzado de un producto atascado). Retorna el dict de _resultado.
     """
     pin_sensor = PIN_INTRARROJO
+    detectado, sensor_bloqueado, sensor_liberado = False, False, False
 
     try:
         init_gpio()
 
+        # El sensor se configura antes que los relés para leerlo con la espiral quieta
+        GPIO.setup(pin_sensor, GPIO.IN)
+
+        def detecta():
+            return GPIO.input(pin_sensor) == GPIO.LOW
+
+        if forzado:
+            sensor_bloqueado = _sensor_bloqueado(detecta)
+            logger.warning("Despacho forzado: sensor %s", "bloqueado, se ignora" if sensor_bloqueado else "libre")
+
         # Configurar pines
         GPIO.setup(pin_fila, GPIO.OUT, initial=GPIO.LOW)
         GPIO.setup(pin_columna, GPIO.OUT, initial=GPIO.LOW)
-        GPIO.setup(pin_sensor, GPIO.IN)
 
         # Activar relés (o preparar señal)
         GPIO.output(pin_fila, GPIO.LOW)
         GPIO.output(pin_columna, GPIO.LOW)
 
         logger.info(f"Expedición en proceso (máximo {tiempo_maximo} segundos)")
-
-        tiempo_inicio = time.time()
-
-        while True:
-            sensor_estado = GPIO.input(pin_sensor)
-            logger.debug(f"Sensor (pin {pin_sensor}) estado: {sensor_estado}")
-
-            if not ignorar_sensor and sensor_estado == GPIO.LOW:
-                logger.info("Movimiento detectado por el sensor. Interrumpiendo expendio.")
-                break
-
-            if time.time() - tiempo_inicio >= tiempo_maximo:
-                logger.info("Tiempo máximo alcanzado. Finalizando expendio.")
-                break
-
-            time.sleep(0.01)
+        detectado, sensor_liberado = _girar(detecta, 1, tiempo_maximo, sensor_bloqueado)
 
     except (RuntimeError, KeyboardInterrupt) as e:
         logger.error("Error durante activar_espiral: %s", e)
@@ -154,6 +195,8 @@ def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20, ignorar_sens
         GPIO.cleanup()  # Limpieza segura
         global GPIO_initialized
         GPIO_initialized = False  # Marcar como no inicializado para futuras llamadas
+
+    return _resultado(detectado, sensor_bloqueado, sensor_liberado)
 
 
 def probar_sensor_infrarrojo():
