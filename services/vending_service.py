@@ -29,24 +29,46 @@ def create_pending_vending(slot_num):
         return {"message": e.message}, e.status
 
 def _activar_rele(fila, columna):
+    """Gira la espiral. Retorna el resultado del sensor (ver slot_service._resultado),
+    None si no es raspberry (no hay motor), o lanza la excepcion si el motor fallo."""
     logger.info("_activar_rele llamado: fila=%s columna=%s platform=%s", fila, columna, APP_PLATFORM)
-    if APP_PLATFORM == "raspberry":
-        logger.info("Activando relé: fila=%s columna=%s modo=%s", fila, columna, MODO_RELES)
-        try:
-            if MODO_RELES == 1:
-                activar_espilar_en_high(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
-            else:
-                activar_espiral_en_low(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
-            logger.info("Relé activado correctamente: fila=%s columna=%s", fila, columna)
-        except Exception as e:
-            logger.error("Error al activar relé (fila=%s columna=%s): %s", fila, columna, str(e))
-    else:
+    if APP_PLATFORM != "raspberry":
         logger.warning("Relé NO activado: APP_PLATFORM='%s' (debe ser 'raspberry')", APP_PLATFORM)
+        return None
+
+    logger.info("Activando relé: fila=%s columna=%s modo=%s", fila, columna, MODO_RELES)
+    if MODO_RELES == 1:
+        resultado = activar_espilar_en_high(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
+    else:
+        resultado = activar_espiral_en_low(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
+    logger.info("Relé activado: fila=%s columna=%s resultado=%s", fila, columna, resultado)
+    return resultado
 
 def _despachar(fila, columna, slot_num):
-    _activar_rele(fila, columna)
+    """Despacha el producto ya cobrado. Retorna {"entregado": bool, "motivo": str|None}.
+
+    Antes un fallo del motor solo quedaba en el log: la venta quedaba aceptada
+    y el cliente pagaba sin recibir nada sin que nadie se enterara. Ahora el
+    resultado vuelve al front y queda en las notas de la venta (se sincronizan
+    a la api).
+    """
+    try:
+        resultado = _activar_rele(fila, columna)
+    except Exception as e:
+        # el motor no giro: el producto sigue en el slot, no se descuenta stock
+        logger.exception("Error al activar relé (fila=%s columna=%s)", fila, columna)
+        return {"entregado": False, "motivo": f"Fallo del motor: {e}"}
+
     if not stock_service.descontar_stock(slot_num):
         logger.warning("No se pudo descontar stock local (slot_num=%s)", slot_num)
+
+    if resultado is None or resultado.get("detectado"):
+        return {"entregado": True, "motivo": None}
+
+    # El motor giro pero el sensor no vio caer el producto (atascado, o el
+    # sensor no lo detecto). El stock se descuenta igual que antes.
+    logger.warning("Sensor no detecto la caida (slot_num=%s): %s", slot_num, resultado)
+    return {"entregado": False, "motivo": "El sensor no detecto la caida del producto"}
 
 def _bancard_post(url, payload, timeout=DEFAULT_TIMEOUT):
     headers = {
@@ -95,10 +117,13 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
         request_sync()
         return error
 
-    _despachar(slot['fila'], slot['columna'], venta['slot_num'])
-    venta = venta_local_service.finalizar_venta(vending_id, "A", metodo_pago)
+    despacho = _despachar(slot['fila'], slot['columna'], venta['slot_num'])
+    # la venta queda aceptada (el pago ya se cobro); si no se confirmo la
+    # entrega queda anotado para revisarla o devolver el dinero
+    notas = None if despacho["entregado"] else f"COBRADA SIN ENTREGA CONFIRMADA: {despacho['motivo']}"
+    venta = venta_local_service.finalizar_venta(vending_id, "A", metodo_pago, notas)
     request_sync()
-    return venta
+    return {**venta, "despacho": despacho}
 
 def _cobrar_qr(vending_id, monto):
     """Retorna None si el pago fue aprobado, o el error."""
