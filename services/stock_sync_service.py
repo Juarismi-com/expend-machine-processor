@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 STOCK_SYNC_INTERVAL = getattr(env, "STOCK_SYNC_INTERVAL", 60)  # segundos
 SYNC_TIMEOUT = 15
 VENTAS_POR_LOTE = 200
+# Una venta rechazada por la api se reintenta en cada ciclo hasta este limite, despues queda
+# como rechazada (sincronizada = 2) con el motivo en sync_error para revisarla a mano
+VENTA_SYNC_MAX_INTENTOS = 5
 # Ventas P/E sin terminar despues de este tiempo se cancelan (cliente abandono o proceso cortado)
 VENTA_ABANDONADA_MINUTOS = 15
 
@@ -122,33 +125,53 @@ def _cancelar_abandonadas(conn):
 
 
 def _push_ventas(conn):
-    """Sube las ventas terminadas (A, R, C) que la api todavia no tiene. Idempotente por uuid."""
+    """Sube las ventas terminadas (A, R, C) que la api todavia no tiene. Idempotente por uuid.
+
+    La api responde venta por venta: las guardadas se marcan sincronizadas y las rechazadas
+    guardan el motivo y suman un intento, sin frenar al resto.
+    """
     _cancelar_abandonadas(conn)
     total = 0
+    ultimo_id = 0
     while True:
+        # avanza por id: una venta rechazada sigue pendiente y no se reenvia en el mismo ciclo
         rows = conn.execute(
-            """SELECT uuid, slot_num, producto_id, precio_venta, estado, metodo_pago, notas, fecha
+            """SELECT id, uuid, slot_num, producto_id, precio_venta, estado, metodo_pago, notas, fecha
                FROM ventas_locales
-               WHERE sincronizada = 0 AND estado IN ('A', 'R', 'C')
+               WHERE sincronizada = 0 AND estado IN ('A', 'R', 'C') AND id > ?
                ORDER BY id LIMIT ?""",
-            (VENTAS_POR_LOTE,),
+            (ultimo_id, VENTAS_POR_LOTE),
         ).fetchall()
         if not rows:
             return total
+        ultimo_id = rows[-1]["id"]
 
         res = requests.post(
             f"{API_URL}/maquinas/{MACHINE_ID}/ventas-sync",
-            json={"ventas": [dict(r) for r in rows]},
+            json={"ventas": [{k: r[k] for k in r.keys() if k != "id"} for r in rows]},
             timeout=SYNC_TIMEOUT,
         )
         res.raise_for_status()
 
+        resultado = res.json()
+        guardadas = [(v.get("id"), v["uuid"]) for v in resultado if v.get("uuid") and v.get("id")]
+        rechazadas = [(v.get("error"), v["uuid"]) for v in resultado if v.get("uuid") and not v.get("id")]
+        for error, uuid in rechazadas:
+            logger.error("La api rechazo la venta %s: %s", uuid, error)
+
         with conn:
             conn.executemany(
-                "UPDATE ventas_locales SET sincronizada = 1, remote_id = ? WHERE uuid = ?",
-                [(v.get("id"), v["uuid"]) for v in res.json()],
+                "UPDATE ventas_locales SET sincronizada = 1, remote_id = ?, sync_error = NULL WHERE uuid = ?",
+                guardadas,
             )
-        total += len(rows)
+            conn.executemany(
+                f"""UPDATE ventas_locales
+                    SET sync_error = ?, sync_intentos = sync_intentos + 1,
+                        sincronizada = CASE WHEN sync_intentos + 1 >= {VENTA_SYNC_MAX_INTENTOS} THEN 2 ELSE 0 END
+                    WHERE uuid = ?""",
+                [(error or "Rechazada por la api", uuid) for error, uuid in rechazadas],
+            )
+        total += len(guardadas)
         if len(rows) < VENTAS_POR_LOTE:
             return total
 
