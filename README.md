@@ -51,7 +51,19 @@ En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el 
 `ESPIRAL_TIEMPO_SEGUNDOS`. Si el producto queda atascado (en la espiral o tapando el sensor), un
 tecnico puede forzar un giro corto del slot para que caiga.
 
-`POST /slots/<slot_num>/forzar` (requiere `Authorization: Bearer <AUTH_TOKEN>` de `env.py`)
+`POST /slots/<slot_num>/forzar` con `Authorization: Bearer <clave>`. La clave puede ser:
+- el `AUTH_TOKEN` completo de `env.py`, o
+- el PIN corto: `FORZAR_PIN` de `env.py` si esta definido, o por defecto los **primeros 6
+  caracteres del `AUTH_TOKEN`**. Es la clave que se escribe en el kiosko.
+
+Tras 5 claves incorrectas seguidas el endpoint queda bloqueado 5 minutos (responde `429`).
+
+```py
+FORZAR_PIN = "123456"  # opcional en env.py, reemplaza a los primeros 6 del AUTH_TOKEN
+```
+
+En el kiosko (`expend-local-app`): menu "Teclado Prueba" -> numero de slot -> Confirmar ->
+"Forzar caida (atascado)" -> clave tecnica. Muestra el resultado del sensor en palabras.
 
 Como decide cuando cortar:
 1. Antes de girar lee el sensor ~0,1 s.
@@ -70,7 +82,7 @@ original. Usar `true` solo si se despacha un producto que no tuvo venta (regalo,
 
 ```sh
 $ curl -X POST http://<ip-maquina>:5001/slots/3/forzar \
-    -H "Authorization: Bearer <AUTH_TOKEN>" -H "Content-Type: application/json" \
+    -H "Authorization: Bearer <clave>" -H "Content-Type: application/json" \
     -d '{"motivo": "producto atascado, cliente pago y no salio"}'
 # {"status": "ok", "slot_num": 3, "segundos": 2, "detectado": true, "sensor_bloqueado": false,
 #  "sensor_liberado": false, "stock_descontado": false, "motivo": "..."}
@@ -87,7 +99,7 @@ Como leer la respuesta:
 - **No registra venta**: no aparece en `ventas_locales` ni en la api. Queda solo en el log
   (`WARNING ... Despacho forzado slot=... motivo=...` y el resultado del sensor).
 - El maximo de 2 segundos es para no soltar 2 productos de una vez; si no cayo, se repite.
-- Errores: `401` token invalido, `400` segundos fuera de rango, `404` slot no sincronizado,
+- Errores: `401` clave invalida, `429` bloqueado por claves incorrectas, `400` segundos fuera de rango, `404` slot no sincronizado,
   `409` slot sin fila/columna.
 
 ### Ventas locales
