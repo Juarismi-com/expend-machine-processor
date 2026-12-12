@@ -1,6 +1,6 @@
 from flask import Blueprint, jsonify
 import requests
-from services import stock_service
+from services import stock_service, evento_service
 from services.stock_sync_service import sync_stock
 
 bp = Blueprint('stock', __name__)
@@ -27,3 +27,9 @@ def force_sync():
         return jsonify(sync_stock())
     except requests.exceptions.RequestException as e:
         return jsonify({"error": "No se pudo sincronizar con la api", "details": str(e)}), 502
+
+
+@bp.route('/eventos', methods=['GET'])
+def list_eventos():
+    """Ultimos eventos/errores registrados en la maquina (sincronizados o no)"""
+    return jsonify(evento_service.list_eventos())

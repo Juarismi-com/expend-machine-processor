@@ -1,7 +1,8 @@
 from env import BANCARD_API_URL, APP_PLATFORM, MODO_RELES
 import requests
 import logging
-from services import stock_service, venta_local_service
+import time
+from services import stock_service, venta_local_service, evento_service
 from services.venta_local_service import VentaError
 from services.stock_sync_service import request_sync
 
@@ -10,8 +11,11 @@ logger = logging.getLogger(__name__)
 
 # Constantes
 DEFAULT_TIMEOUT = 20
-QR_TIMEOUT = 90      # QR requiere que el usuario escanee, necesita más tiempo
-TARJETA_TIMEOUT = 60 # tarjeta requiere que el usuario acerque/inserte, necesita más tiempo
+# Bancard puede tardar hasta ~3 minutos en responder; si cortamos antes, la
+# venta queda rechazada aunque Bancard la termine cobrando. 210s = 3 min + margen.
+BANCARD_TIMEOUT = 210
+# Una respuesta de Bancard que tarda mas que esto queda registrada como evento (WARNING)
+BANCARD_LENTO_SEGUNDOS = 60
 ESPIRAL_TIEMPO_SEGUNDOS = 5
 
 if (APP_PLATFORM == "raspberry"):
@@ -70,16 +74,40 @@ def _despachar(fila, columna, slot_num):
     logger.warning("Sensor no detecto la caida (slot_num=%s): %s", slot_num, resultado)
     return {"entregado": False, "motivo": "El sensor no detecto la caida del producto"}
 
-def _bancard_post(url, payload, timeout=DEFAULT_TIMEOUT):
+def _bancard_post(url, payload, vending_id, timeout=BANCARD_TIMEOUT):
+    """POST a Bancard. Los timeouts, fallos de conexion y respuestas lentas quedan
+    registrados como evento (con la duracion) para revisarlos desde la api."""
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "PostmanRuntime/7.36.0"
     }
     logger.info("Enviando request a Bancard: url=%s payload=%s", url, payload)
-    res = requests.post(url, json=payload, headers=headers, timeout=timeout)
-    logger.info("Respuesta Bancard: status=%s body=%s", res.status_code, res.text)
+    inicio = time.monotonic()
+    detalle = {"url": url, "payload": payload, "timeout_s": timeout}
+    try:
+        res = requests.post(url, json=payload, headers=headers, timeout=timeout)
+    except requests.exceptions.Timeout as e:
+        detalle.update(duracion_ms=_ms_desde(inicio), error=str(e))
+        evento_service.registrar("BANCARD_TIMEOUT", f"Bancard no respondio en {timeout}s",
+                                 venta_id=vending_id, detalle=detalle)
+        raise
+    except requests.exceptions.RequestException as e:
+        detalle.update(duracion_ms=_ms_desde(inicio), error=str(e))
+        evento_service.registrar("BANCARD_CONEXION", f"Fallo la conexion con Bancard: {e}",
+                                 venta_id=vending_id, detalle=detalle)
+        raise
+
+    duracion_ms = _ms_desde(inicio)
+    logger.info("Respuesta Bancard: status=%s duracion_ms=%s body=%s", res.status_code, duracion_ms, res.text)
+    if duracion_ms > BANCARD_LENTO_SEGUNDOS * 1000:
+        detalle.update(duracion_ms=duracion_ms, status=res.status_code)
+        evento_service.registrar("BANCARD_LENTO", f"Bancard respondio en {duracion_ms / 1000:.0f}s",
+                                 nivel="WARNING", venta_id=vending_id, detalle=detalle)
     return res
+
+def _ms_desde(inicio):
+    return int((time.monotonic() - inicio) * 1000)
 
 def _error(message, status, **extra):
     # bancard_status: el front lo usa para mostrar el error al cliente
@@ -106,11 +134,23 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
         else:
             error = _cobrar_tarjeta(vending_id, monto)
     except requests.exceptions.Timeout:
+        # el evento BANCARD_TIMEOUT ya quedo registrado en _bancard_post
         logger.error("Timeout en request a Bancard (vending_id=%s)", vending_id)
         error = _error("Timeout contra servidor de Bancard", 504)
+    except requests.exceptions.RequestException as e:
+        # el evento BANCARD_CONEXION ya quedo registrado en _bancard_post
+        logger.error("Fallo de conexion con Bancard (vending_id=%s): %s", vending_id, e)
+        error = _error("No se pudo conectar con el servidor de Bancard", 502)
     except Exception as e:
         logger.exception("Error inesperado en confirm_vending_card (vending_id=%s): %s", vending_id, str(e))
+        evento_service.registrar("COBRO_ERROR", f"Error inesperado al cobrar: {e}",
+                                 venta_id=vending_id, detalle={"metodo_pago": metodo_pago})
         error = _error(str(e), 500)
+    else:
+        if error:
+            # Bancard respondio pero no aprobo (rechazo, respuesta invalida, etc.)
+            evento_service.registrar("BANCARD_RECHAZO", error["message"], nivel="WARNING",
+                                     venta_id=vending_id, detalle={"metodo_pago": metodo_pago, **error})
 
     if error:
         venta_local_service.finalizar_venta(vending_id, "R", metodo_pago, error["message"])
@@ -121,6 +161,10 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
     # la venta queda aceptada (el pago ya se cobro); si no se confirmo la
     # entrega queda anotado para revisarla o devolver el dinero
     notas = None if despacho["entregado"] else f"COBRADA SIN ENTREGA CONFIRMADA: {despacho['motivo']}"
+    if not despacho["entregado"]:
+        evento_service.registrar("DESPACHO_ERROR", notas, venta_id=vending_id,
+                                 detalle={"slot_num": venta['slot_num'], "fila": slot['fila'],
+                                          "columna": slot['columna'], "metodo_pago": metodo_pago})
     venta = venta_local_service.finalizar_venta(vending_id, "A", metodo_pago, notas)
     request_sync()
     return {**venta, "despacho": despacho}
@@ -132,7 +176,7 @@ def _cobrar_qr(vending_id, monto):
         "monto": monto,
         "montoVuelto": 0
     }
-    res = _bancard_post(BANCARD_API_URL + "/pos/venta-qr", payload, timeout=QR_TIMEOUT)
+    res = _bancard_post(BANCARD_API_URL + "/pos/venta-qr", payload, vending_id)
 
     if res.status_code == 200:
         return None
@@ -149,7 +193,7 @@ def _cobrar_tarjeta(vending_id, monto):
         "monto": monto,
         "montoVuelto": 0
     }
-    res_paso1 = _bancard_post(BANCARD_API_URL + "/pos/venta-ux", payload_paso1, timeout=TARJETA_TIMEOUT)
+    res_paso1 = _bancard_post(BANCARD_API_URL + "/pos/venta-ux", payload_paso1, vending_id)
 
     if res_paso1.status_code != 200:
         logger.warning("Paso 1 tarjeta fallido (vending_id=%s status=%s): %s",
@@ -174,7 +218,7 @@ def _cobrar_tarjeta(vending_id, monto):
         "bin": bin_,
         "monto": monto
     }
-    res_paso2 = _bancard_post(BANCARD_API_URL + "/pos/descuento", payload_paso2)
+    res_paso2 = _bancard_post(BANCARD_API_URL + "/pos/descuento", payload_paso2, vending_id)
 
     if res_paso2.status_code == 200:
         return None

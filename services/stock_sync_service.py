@@ -7,6 +7,7 @@ import requests
 import env
 from env import API_URL, MACHINE_ID
 from database.conn import connect
+from services import evento_service
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +177,33 @@ def _push_ventas(conn):
             return total
 
 
+def _push_eventos(conn):
+    """Sube los eventos (errores) registrados en la maquina. Idempotente por uuid."""
+    total = 0
+    ultimo_id = 0
+    while True:
+        rows = evento_service.pendientes(conn, ultimo_id, VENTAS_POR_LOTE)
+        if not rows:
+            break
+        ultimo_id = rows[-1]["id"]
+
+        res = requests.post(
+            f"{API_URL}/maquinas/{MACHINE_ID}/eventos-sync",
+            json={"eventos": [{k: r[k] for k in r.keys() if k != "id"} for r in rows]},
+            timeout=SYNC_TIMEOUT,
+        )
+        res.raise_for_status()
+
+        guardados = [e["uuid"] for e in res.json() if e.get("uuid") and not e.get("error")]
+        evento_service.marcar_sincronizados(conn, guardados)
+        total += len(guardados)
+        if len(rows) < VENTAS_POR_LOTE:
+            break
+
+    evento_service.purgar_viejos(conn)
+    return total
+
+
 def _push_local(conn):
     """Envia el stock local y confirma las reposiciones aplicadas que la api aun no conoce."""
     slots = [
@@ -231,6 +259,13 @@ def _sync(conn):
         # una venta rechazada por la api no debe frenar el sync de stock
         logger.error("La api rechazo el push de ventas: %s %s", e, e.response.text if e.response is not None else "")
 
+    eventos = 0
+    try:
+        eventos = _push_eventos(conn)
+    except requests.exceptions.HTTPError as e:
+        # ej. api sin el endpoint todavia: los eventos quedan pendientes y no frenan el sync
+        logger.error("La api rechazo el push de eventos: %s %s", e, e.response.text if e.response is not None else "")
+
     data = _pull_remoto()
 
     with conn:
@@ -241,6 +276,7 @@ def _sync(conn):
 
     return {
         "ventas_enviadas": ventas,
+        "eventos_enviados": eventos,
         "reposiciones_aplicadas": reposiciones,
         "slots_enviados": slots,
         "reposiciones_confirmadas": confirmadas,
