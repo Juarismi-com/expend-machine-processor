@@ -1,0 +1,11 @@
+[Unit]
+Description=Automatica Vending - actualizacion del processor desde git
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# root para poder reiniciar automatica-vending; git corre como rasp dentro del script
+User=root
+Environment=UPDATE_BRANCH=main
+ExecStart=/bin/bash /home/rasp/automatica-vending/expend-machine-processor/autostart/update_processor.sh

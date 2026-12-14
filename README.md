@@ -147,6 +147,39 @@ $ bash run.sh
 
 ```
 
+### Actualizacion automatica (timer de systemd)
+Todas las noches (03:30, con hasta 20 min al azar) `autostart/update_processor.sh` hace `git fetch`
+de `origin/main`. Si hay commits nuevos avanza con fast-forward, reinicia `automatica-vending` y
+espera hasta 120 s a que `http://127.0.0.1:5001/` responda. Si no responde, vuelve al commit
+anterior y reinicia de nuevo.
+
+No actualiza si hay cambios sin commitear en la maquina ni si la rama local diverge de origin.
+`env.py` y la base sqlite estan en `.gitignore`, asi que no se tocan.
+
+Instalacion (una vez, en el raspberry). El usuario `rasp` tiene que poder hacer `git fetch` sin
+pedir clave (deploy key ssh de solo lectura en GitHub):
+```sh
+$ cd /home/rasp/automatica-vending/expend-machine-processor
+$ sudo -u rasp git fetch origin main   # verificar acceso al repo
+$ sudo cp autostart/automatica-vending-update.service autostart/automatica-vending-update.timer /etc/systemd/system/
+$ sudo systemctl daemon-reload
+$ sudo systemctl enable --now automatica-vending-update.timer
+```
+
+Uso:
+```sh
+$ systemctl list-timers automatica-vending-update.timer   # proxima ejecucion
+$ sudo systemctl start automatica-vending-update           # actualizar ahora
+$ journalctl -u automatica-vending-update -n 50            # que hizo la ultima vez
+```
+Para seguir otra rama (ej. `release`), cambiar `UPDATE_BRANCH` en el `.service`.
+
+Limitaciones:
+- El rollback solo detecta que la app no levanta (no responde en `/`). Un error de logica que no
+  tumbe la app se queda instalado hasta que se suba un arreglo.
+- Si un commit se revierte por rollback, se vuelve a intentar cada noche (y se revierte otra vez)
+  mientras siga siendo el ultimo de la rama. Se corta subiendo un commit que lo arregle o lo revierta.
+
 ### Verificar internamente los datos en el sqlitea
 ```sh
 $ sqlite3 db/expend_local.db
