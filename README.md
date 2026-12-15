@@ -102,6 +102,28 @@ Como leer la respuesta:
 - Errores: `401` clave invalida, `429` bloqueado por claves incorrectas, `400` segundos fuera de rango, `404` slot no sincronizado,
   `409` slot sin fila/columna.
 
+### Errores de cobro (`PATCH /vending/<id>/<qr|tarjeta>`)
+
+Si la venta no se concreta la respuesta trae `message`, `motivo` y `bancard_status`
+(y `bancard_response` con lo que contesto el POS, si llego a contestar):
+
+| motivo | significado | evento |
+|---|---|---|
+| `CANCELADO` | el cliente no completo el pago (cancelo, no paso la tarjeta, no escaneo) | `BANCARD_CANCELADO` (INFO) |
+| `RECHAZADO` | el banco o la tarjeta rechazo el pago | `BANCARD_RECHAZO` (WARNING) |
+| `ERROR_POS` | el POS fallo o respondio algo invalido | `BANCARD_ERROR` (ERROR) |
+| `SIN_CONEXION` | no se pudo conectar con el POS | `BANCARD_CONEXION` (ERROR) |
+| `ERROR_INTERNO` | fallo de la maquina (slot sin fila/columna, venta invalida, excepcion) | `COBRO_ERROR` si fue una excepcion |
+
+No hay limite de espera de la respuesta del POS: la maquina espera hasta que el POS
+diga si cobro o no (solo se limita a 10 s la conexion). Respuestas de mas de 60 s quedan
+como evento `BANCARD_LENTO` (WARNING).
+
+`CANCELADO` / `RECHAZADO` / `ERROR_POS` salen de buscar palabras en la respuesta del POS
+(`_PALABRAS_CANCELADO` y `_PALABRAS_RECHAZADO` en `services/vending_service.py`). Lo que no
+matchea ninguna queda como `ERROR_POS`: si aparecen cancelaciones o rechazos ahi, agregar
+la palabra que traiga la respuesta.
+
 ### Ventas locales
 La venta se registra y ejecuta completa en la maquina (tabla `ventas_locales`), sin llamar a la api:
 1. `POST /vending/ {slot_num}` valida stock/producto/precio locales y crea la venta `P`.

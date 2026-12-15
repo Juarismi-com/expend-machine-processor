@@ -29,7 +29,8 @@ def create_vending():
 def update_vending_card(vending_id, metodo_pago):
     """Cobra la venta local con el POS (qr o tarjeta) y despacha el producto
 
-    Return: la venta aceptada, o un json con message y bancard_status si no se concreto
+    Return: la venta aceptada, o un json con message, motivo y bancard_status si no se concreto
+    (motivo: CANCELADO, RECHAZADO, ERROR_POS, SIN_CONEXION o ERROR_INTERNO)
     """
 
     if request.method != 'PATCH':

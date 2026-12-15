@@ -11,9 +11,11 @@ logger = logging.getLogger(__name__)
 
 # Constantes
 DEFAULT_TIMEOUT = 20
-# Bancard puede tardar hasta ~3 minutos en responder; si cortamos antes, la
-# venta queda rechazada aunque Bancard la termine cobrando. 210s = 3 min + margen.
-BANCARD_TIMEOUT = 210
+# Al POS no se le pone limite de espera de la respuesta: el resultado del cobro
+# (aprobado o no) lo decide el POS. Si cortaramos antes, la venta quedaba
+# rechazada aunque Bancard la terminara cobrando. Solo se limita la conexion:
+# si no se puede conectar, el pedido nunca llego al POS y no hubo cobro.
+BANCARD_CONNECT_TIMEOUT = 10
 # Una respuesta de Bancard que tarda mas que esto queda registrada como evento (WARNING)
 BANCARD_LENTO_SEGUNDOS = 60
 ESPIRAL_TIEMPO_SEGUNDOS = 5
@@ -74,9 +76,10 @@ def _despachar(fila, columna, slot_num):
     logger.warning("Sensor no detecto la caida (slot_num=%s): %s", slot_num, resultado)
     return {"entregado": False, "motivo": "El sensor no detecto la caida del producto"}
 
-def _bancard_post(url, payload, vending_id, timeout=BANCARD_TIMEOUT):
-    """POST a Bancard. Los timeouts, fallos de conexion y respuestas lentas quedan
-    registrados como evento (con la duracion) para revisarlos desde la api."""
+def _bancard_post(url, payload, vending_id):
+    """POST a Bancard: espera la respuesta del POS sin limite. Los fallos de
+    conexion y las respuestas lentas quedan registrados como evento (con la
+    duracion) para revisarlos desde la api."""
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -84,14 +87,10 @@ def _bancard_post(url, payload, vending_id, timeout=BANCARD_TIMEOUT):
     }
     logger.info("Enviando request a Bancard: url=%s payload=%s", url, payload)
     inicio = time.monotonic()
-    detalle = {"url": url, "payload": payload, "timeout_s": timeout}
+    detalle = {"url": url, "payload": payload}
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=timeout)
-    except requests.exceptions.Timeout as e:
-        detalle.update(duracion_ms=_ms_desde(inicio), error=str(e))
-        evento_service.registrar("BANCARD_TIMEOUT", f"Bancard no respondio en {timeout}s",
-                                 venta_id=vending_id, detalle=detalle)
-        raise
+        # (conexion, lectura): la lectura sin limite, se espera lo que diga el POS
+        res = requests.post(url, json=payload, headers=headers, timeout=(BANCARD_CONNECT_TIMEOUT, None))
     except requests.exceptions.RequestException as e:
         detalle.update(duracion_ms=_ms_desde(inicio), error=str(e))
         evento_service.registrar("BANCARD_CONEXION", f"Fallo la conexion con Bancard: {e}",
@@ -109,22 +108,66 @@ def _bancard_post(url, payload, vending_id, timeout=BANCARD_TIMEOUT):
 def _ms_desde(inicio):
     return int((time.monotonic() - inicio) * 1000)
 
-def _error(message, status, **extra):
-    # bancard_status: el front lo usa para mostrar el error al cliente
-    return {"message": message, "bancard_status": status, **extra}
+# motivo: por que no se concreto la venta. El front lo usa para elegir el
+# mensaje al cliente sin tener que interpretar message ni bancard_status.
+MOTIVO_CANCELADO = "CANCELADO"        # el cliente no completo el pago (cancelo / no paso la tarjeta / no escaneo)
+MOTIVO_RECHAZADO = "RECHAZADO"        # el banco o la tarjeta rechazo el pago
+MOTIVO_ERROR_POS = "ERROR_POS"        # el POS fallo o respondio algo invalido
+MOTIVO_SIN_CONEXION = "SIN_CONEXION"  # no se pudo conectar con el POS
+MOTIVO_ERROR_INTERNO = "ERROR_INTERNO"  # fallo de la maquina (config del slot, venta invalida, excepcion)
+
+# Palabras que se buscan en la respuesta del POS (en minusculas) para saber si
+# fue el cliente o el banco. AJUSTAR con respuestas reales del POS: lo que no
+# matchea ninguna cae en ERROR_POS.
+_PALABRAS_CANCELADO = ("cancel", "abort", "expir", "tiempo", "timeout", "time out")
+_PALABRAS_RECHAZADO = ("rechaz", "denegad", "declin", "deneg", "insuficiente", "no aprobad",
+                       "no autorizad", "pin incorrecto", "tarjeta invalida", "tarjeta vencida")
+
+# evento que se registra por motivo de rechazo del POS: (tipo, nivel)
+_EVENTO_POR_MOTIVO = {
+    MOTIVO_CANCELADO: ("BANCARD_CANCELADO", "INFO"),
+    MOTIVO_RECHAZADO: ("BANCARD_RECHAZO", "WARNING"),
+    MOTIVO_ERROR_POS: ("BANCARD_ERROR", "ERROR"),
+}
+
+_MENSAJES = {
+    MOTIVO_CANCELADO: "El pago con {medio} no se completó (cancelado o sin respuesta del cliente)",
+    MOTIVO_RECHAZADO: "El pago con {medio} fue rechazado",
+    MOTIVO_ERROR_POS: "Error del POS de Bancard al cobrar con {medio}",
+}
+
+
+def _error(message, status, motivo=MOTIVO_ERROR_INTERNO, **extra):
+    # bancard_status: codigo HTTP del POS (o el nuestro si no se llego a cobrar)
+    return {"message": message, "motivo": motivo, "bancard_status": status, **extra}
+
+def _clasificar_rechazo(texto):
+    """Motivo de una respuesta no aprobada del POS, segun el cuerpo de la respuesta."""
+    texto = (texto or "").lower()
+    if any(p in texto for p in _PALABRAS_CANCELADO):
+        return MOTIVO_CANCELADO
+    if any(p in texto for p in _PALABRAS_RECHAZADO):
+        return MOTIVO_RECHAZADO
+    return MOTIVO_ERROR_POS
+
+def _error_pos(res, medio, paso):
+    """Error para una respuesta no-200 del POS, clasificada por motivo."""
+    motivo = _clasificar_rechazo(res.text)
+    return _error(_MENSAJES[motivo].format(medio=medio), res.status_code, motivo,
+                  paso=paso, bancard_response=res.text)
 
 def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
     """Cobra con el POS, despacha y confirma la venta local."""
     try:
         venta_local_service.tomar_venta(vending_id)
     except VentaError as e:
-        return _error(e.message, e.status)
+        return _error(e.message, e.status, MOTIVO_ERROR_INTERNO)
 
     venta = venta_local_service.get_venta(vending_id)
     slot = stock_service.get_slot(venta['slot_num'])
     if slot is None or slot['fila'] is None or slot['columna'] is None:
         venta_local_service.finalizar_venta(vending_id, "R", metodo_pago, "Slot sin fila/columna")
-        return _error("Configuración de fila o columna no válida", 500)
+        return _error("Configuración de fila o columna no válida", 500, MOTIVO_ERROR_INTERNO)
 
     monto = int(float(venta['precio_venta']))
 
@@ -133,23 +176,21 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
             error = _cobrar_qr(vending_id, monto)
         else:
             error = _cobrar_tarjeta(vending_id, monto)
-    except requests.exceptions.Timeout:
-        # el evento BANCARD_TIMEOUT ya quedo registrado en _bancard_post
-        logger.error("Timeout en request a Bancard (vending_id=%s)", vending_id)
-        error = _error("Timeout contra servidor de Bancard", 504)
     except requests.exceptions.RequestException as e:
         # el evento BANCARD_CONEXION ya quedo registrado en _bancard_post
         logger.error("Fallo de conexion con Bancard (vending_id=%s): %s", vending_id, e)
-        error = _error("No se pudo conectar con el servidor de Bancard", 502)
+        error = _error("No se pudo conectar con el servidor de Bancard", 502, MOTIVO_SIN_CONEXION)
     except Exception as e:
         logger.exception("Error inesperado en confirm_vending_card (vending_id=%s): %s", vending_id, str(e))
         evento_service.registrar("COBRO_ERROR", f"Error inesperado al cobrar: {e}",
                                  venta_id=vending_id, detalle={"metodo_pago": metodo_pago})
-        error = _error(str(e), 500)
+        error = _error(str(e), 500, MOTIVO_ERROR_INTERNO)
     else:
         if error:
-            # Bancard respondio pero no aprobo (rechazo, respuesta invalida, etc.)
-            evento_service.registrar("BANCARD_RECHAZO", error["message"], nivel="WARNING",
+            # Bancard respondio pero no aprobo: el tipo/nivel del evento depende
+            # de si fue el cliente, el banco o el POS
+            tipo, nivel = _EVENTO_POR_MOTIVO.get(error["motivo"], ("BANCARD_ERROR", "ERROR"))
+            evento_service.registrar(tipo, error["message"], nivel=nivel,
                                      venta_id=vending_id, detalle={"metodo_pago": metodo_pago, **error})
 
     if error:
@@ -183,7 +224,7 @@ def _cobrar_qr(vending_id, monto):
 
     logger.warning("Pago QR no satisfactorio (vending_id=%s status=%s): %s",
                    vending_id, res.status_code, res.text)
-    return _error("No se pudo confirmar la venta", res.status_code, bancard_response=res.text)
+    return _error_pos(res, "QR", "venta-qr")
 
 def _cobrar_tarjeta(vending_id, monto):
     """Retorna None si el pago fue aprobado, o el error."""
@@ -198,19 +239,20 @@ def _cobrar_tarjeta(vending_id, monto):
     if res_paso1.status_code != 200:
         logger.warning("Paso 1 tarjeta fallido (vending_id=%s status=%s): %s",
                        vending_id, res_paso1.status_code, res_paso1.text)
-        return _error("No se pudo iniciar la venta con tarjeta", res_paso1.status_code,
-                      bancard_response=res_paso1.text)
+        return _error_pos(res_paso1, "tarjeta", "venta-ux")
 
     try:
         paso1_json = res_paso1.json()
     except Exception:
-        return _error("Respuesta del paso 1 no es JSON válida", 502, raw=res_paso1.text)
+        return _error("Respuesta del POS (paso 1) no es JSON válida", 502, MOTIVO_ERROR_POS,
+                      paso="venta-ux", raw=res_paso1.text)
 
     nsu = paso1_json.get("nsu")
     bin_ = paso1_json.get("bin")
     if nsu is None or bin_ is None:
         logger.warning("Paso 1 tarjeta no retornó nsu/bin (vending_id=%s): %s", vending_id, paso1_json)
-        return _error("Respuesta del paso 1 no contiene nsu o bin", 502, bancard_response=paso1_json)
+        return _error("Respuesta del POS (paso 1) no contiene nsu o bin", 502, MOTIVO_ERROR_POS,
+                      paso="venta-ux", bancard_response=paso1_json)
 
     # Paso 2: confirmar venta con NSU y BIN
     payload_paso2 = {
@@ -225,5 +267,4 @@ def _cobrar_tarjeta(vending_id, monto):
 
     logger.warning("Paso 2 tarjeta fallido (vending_id=%s status=%s): %s",
                    vending_id, res_paso2.status_code, res_paso2.text)
-    return _error("No se pudo confirmar la venta con tarjeta", res_paso2.status_code,
-                  bancard_response=res_paso2.text)
+    return _error_pos(res_paso2, "tarjeta", "descuento")
