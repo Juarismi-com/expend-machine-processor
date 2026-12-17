@@ -7,7 +7,7 @@ import requests
 import env
 from env import API_URL, MACHINE_ID
 from database.conn import connect
-from services import evento_service
+from services import evento_service, voucher_service
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,12 @@ def _aplicar_remoto(conn, data):
             rep["id"], rep["slot_num"], rep.get("tipo"), cantidad, stock_anterior, stock_resultante,
         )
 
+    # solo si la api ya manda vouchers (una api vieja no los tiene y no hay que borrar los locales)
+    if "vouchers" in data:
+        disponibles, borrados = voucher_service.aplicar_remotos(conn, data["vouchers"] or [])
+        if borrados:
+            logger.info("Vouchers: %s disponibles, %s borrados (anulados/vencidos)", disponibles, borrados)
+
     return aplicadas
 
 
@@ -137,7 +143,8 @@ def _push_ventas(conn):
     while True:
         # avanza por id: una venta rechazada sigue pendiente y no se reenvia en el mismo ciclo
         rows = conn.execute(
-            """SELECT id, uuid, slot_num, producto_id, precio_venta, estado, metodo_pago, notas, fecha
+            """SELECT id, uuid, slot_num, producto_id, precio_venta, estado, metodo_pago, notas, fecha,
+                      voucher_codigo
                FROM ventas_locales
                WHERE sincronizada = 0 AND estado IN ('A', 'R', 'C') AND id > ?
                ORDER BY id LIMIT ?""",

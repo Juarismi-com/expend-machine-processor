@@ -27,13 +27,18 @@ def create_vending():
 
 @bp.route("/<int:vending_id>/<string:metodo_pago>", methods=['PATCH','OPTIONS'])
 def update_vending_card(vending_id, metodo_pago):
-    """Cobra la venta local con el POS (qr o tarjeta) y despacha el producto
+    """Cobra la venta local con el POS (qr o tarjeta) o con un voucher y despacha el producto
+
+    metodo_pago voucher: body {"codigo": "12345678"}, se canjea en la maquina sin POS.
 
     Return: la venta aceptada, o un json con message, motivo y bancard_status si no se concreto
-    (motivo: CANCELADO, RECHAZADO, ERROR_POS, SIN_CONEXION o ERROR_INTERNO)
+    (motivo: CANCELADO, RECHAZADO, ERROR_POS, SIN_CONEXION, ERROR_INTERNO o, con voucher,
+    VOUCHER_INVALIDO, VOUCHER_OTRO_SLOT, VOUCHER_USADO, VOUCHER_NO_VIGENTE, VOUCHER_VENCIDO,
+    VOUCHER_BLOQUEADO)
     """
 
     if request.method != 'PATCH':
         return "pass"
 
-    return jsonify(confirm_vending_card(vending_id, metodo_pago))
+    codigo = (request.get_json(silent=True) or {}).get("codigo")
+    return jsonify(confirm_vending_card(vending_id, metodo_pago, codigo))

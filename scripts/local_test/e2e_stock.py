@@ -48,6 +48,21 @@ results = []
 
 # ---------------------------------------------------------------- utilidades
 
+def _jwt_admin(secret="test"):
+    """Token de superadmin firmado con el JWT_SECRET con que se levanta la api (HS256)."""
+    import base64, hashlib, hmac
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    payload = b64(json.dumps({"id": 1, "is_admin": True, "exp": int(time.time()) + 86400}).encode())
+    firma = hmac.new(secret.encode(), f"{header}.{payload}".encode(), hashlib.sha256).digest()
+    return f"{header}.{payload}.{b64(firma)}"
+
+
+# requests a los endpoints del admin (piden el header auth_token)
+admin = requests.Session()
+admin.headers["auth_token"] = _jwt_admin()
+
+
 def log(msg):
     print(f"\033[36m==>\033[0m {msg}", flush=True)
 
@@ -101,6 +116,10 @@ def crear_venta(slot_num):
     """La venta se registra en la maquina (como lo hace el kiosko)."""
     res = requests.post(f"{PROC}/vending/", json={"slot_num": slot_num}, timeout=10)
     return res.json()
+
+
+def pagar_voucher(venta_id, codigo):
+    return requests.patch(f"{PROC}/vending/{venta_id}/voucher", json={"codigo": codigo}, timeout=30).json()
 
 
 def pagar(venta_id, metodo="qr"):
@@ -183,10 +202,11 @@ def start_processor():
 def seed():
     log("Cargando maquina, producto y slots de prueba")
     mysql(f"""
-        INSERT INTO productos (id, nombre, precio) VALUES (1, 'Coca Cola', 5000);
+        INSERT INTO productos (id, nombre, precio) VALUES (1, 'Coca Cola', 5000)
+            ON DUPLICATE KEY UPDATE nombre = VALUES(nombre), precio = VALUES(precio);
         INSERT INTO maquinas (uuid, etiqueta, cantidad_slot) VALUES ('{MACHINE_ID}', 'Test', 2);
-        INSERT INTO slots (maquina_id, slot_num, producto_id, stock, stock_minimo, precio, precio_oferta)
-        VALUES ('{MACHINE_ID}', 1, 1, 3, 1, 5000, 0), ('{MACHINE_ID}', 2, 1, 0, 1, 7000, 0);
+        INSERT INTO slots (maquina_id, slot_num, producto_id, stock, stock_minimo, stock_inicial, precio, precio_oferta)
+        VALUES ('{MACHINE_ID}', 1, 1, 3, 1, 20, 5000, 0), ('{MACHINE_ID}', 2, 1, 0, 1, 20, 7000, 0);
         INSERT INTO slot_config (slot_num, fila, columna, maquina_id)
         VALUES (1, 17, 12, '{MACHINE_ID}'), (2, 17, 16, '{MACHINE_ID}');
     """)
@@ -206,7 +226,8 @@ def seed_demo():
     log("Cargando datos de demo")
     mysql(f"""
         INSERT INTO productos (id, nombre, precio) VALUES
-            (2, 'Agua Mineral 500ml', 4000), (3, 'Papas Fritas', 6000), (4, 'Chocolate', 3500);
+            (2, 'Agua Mineral 500ml', 4000), (3, 'Papas Fritas', 6000), (4, 'Chocolate', 3500)
+            ON DUPLICATE KEY UPDATE nombre = VALUES(nombre), precio = VALUES(precio);
         UPDATE slots SET stock_inicial = 10, stock_minimo = 3 WHERE maquina_id = '{MACHINE_ID}';
         INSERT INTO slots (maquina_id, slot_num, producto_id, stock, stock_minimo, stock_inicial, precio, precio_oferta)
         VALUES ('{MACHINE_ID}', 3, 2, 8, 2, 8, 4000, 0),
@@ -234,7 +255,8 @@ def escenarios():
     check("slot 2 local = 0", local_stock(2) == 0, local_stock(2))
 
     log("3. Reposicion desde la api (pull)")
-    rep = requests.post(f"{API}/slots/2/reposiciones", json={"cantidad": 5}, timeout=5).json()
+    slot2 = mysql(f"SELECT id FROM slots WHERE maquina_id='{MACHINE_ID}' AND slot_num=2")[0][0]
+    rep = admin.post(f"{API}/slots/{slot2}/reposiciones", json={"cantidad": 5}, timeout=5).json()
     check("reposicion creada pendiente", rep.get("estado") == "P", rep)
     sync()
     check("slot 2 local = 5", local_stock(2) == 5, local_stock(2))
@@ -273,7 +295,7 @@ def escenarios():
 
     log("7. Ajuste desde el admin (PATCH /slots/:id con stock)")
     slot_id = mysql(f"SELECT id FROM slots WHERE maquina_id='{MACHINE_ID}' AND slot_num=1")[0][0]
-    requests.patch(f"{API}/slots/{slot_id}", json={"precio": 6000, "stock": 10}, timeout=5)
+    admin.patch(f"{API}/slots/{slot_id}", json={"precio": 6000, "stock": 10}, timeout=5)
     check("ajuste tipo A pendiente creado",
           mysql("SELECT COUNT(*) FROM reposiciones WHERE tipo='A' AND estado='P'")[0][0] == "1")
     sync()
@@ -282,28 +304,29 @@ def escenarios():
     check("precio actualizado en local", precio == 6000, precio)
 
     log("7b. Cambio de producto en un slot: el stock pasa a 0 hasta que se llene")
-    mysql("INSERT INTO productos (id, nombre, precio) VALUES (9, 'Agua', 4000)")
-    requests.patch(f"{API}/slots/{slot_id}", json={"producto_id": 9, "precio": 4000}, timeout=5)
+    mysql("INSERT INTO productos (id, nombre, precio) VALUES (9, 'Agua', 4000) "
+          "ON DUPLICATE KEY UPDATE nombre = VALUES(nombre), precio = VALUES(precio)")
+    admin.patch(f"{API}/slots/{slot_id}", json={"producto_id": 9, "precio": 4000}, timeout=5)
     nota = mysql("SELECT notas FROM reposiciones WHERE tipo='A' AND estado='P' ORDER BY id DESC LIMIT 1")
     check("ajuste a 0 por cambio de producto", nota and "Agua" in nota[0][0], nota)
     sync()
     slot = requests.get(f"{PROC}/stock/1", timeout=5).json()
     check("slot 1 local: producto nuevo y stock 0", slot["producto_id"] == 9 and slot["stock"] == 0, slot)
-    requests.post(f"{API}/slots/{slot_id}/reposiciones", json={"cantidad": 10}, timeout=5)
-    requests.patch(f"{API}/slots/{slot_id}", json={"producto_id": 1, "precio": 6000}, timeout=5)
+    admin.post(f"{API}/slots/{slot_id}/reposiciones", json={"cantidad": 10}, timeout=5)
+    admin.patch(f"{API}/slots/{slot_id}", json={"producto_id": 1, "precio": 6000}, timeout=5)
     sync()
     check("volver al producto original tambien reinicia el stock", local_stock(1) == 0, local_stock(1))
-    requests.post(f"{API}/slots/{slot_id}/reposiciones", json={"cantidad": 10}, timeout=5)
+    admin.post(f"{API}/slots/{slot_id}/reposiciones", json={"cantidad": 10}, timeout=5)
     sync()
     check("llenado despues del cambio", local_stock(1) == 10, local_stock(1))
 
     log("7c. GPIO configurado en el admin: la maquina lo descarga (pull)")
     slot2_id = mysql(f"SELECT id FROM slots WHERE maquina_id='{MACHINE_ID}' AND slot_num=2")[0][0]
-    res = requests.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 1, "columna": 99}, timeout=5)
+    res = admin.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 1, "columna": 99}, timeout=5)
     check("pin invalido se rechaza", res.status_code == 400, res.text)
-    res = requests.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 22, "columna": 22}, timeout=5)
+    res = admin.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 22, "columna": 22}, timeout=5)
     check("fila y columna iguales se rechaza", res.status_code == 400, res.text)
-    res = requests.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 22, "columna": 23}, timeout=5)
+    res = admin.patch(f"{API}/slots/{slot2_id}/config", json={"fila": 22, "columna": 23}, timeout=5)
     check("GPIO guardado en la api", res.status_code == 200, res.text)
     sync()
     res = requests.get(f"{PROC}/slots/2", timeout=10).json()
@@ -311,6 +334,61 @@ def escenarios():
     sync()
     cfg = mysql(f"SELECT fila, columna FROM slot_config WHERE maquina_id='{MACHINE_ID}' AND slot_num=2")
     check("el sync no modifica el GPIO de la api", cfg == [["22", "23"]], cfg)
+
+    log("7d. Vouchers: se cargan en el admin, la maquina los baja y los canjea sin POS")
+    hoy = time.strftime("%Y-%m-%d")
+    manana = time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400))
+    url_vouchers = f"{API}/maquinas/{MACHINE_ID}/vouchers"
+    res = admin.post(url_vouchers, json={"slot_num": 99, "fecha_desde": hoy, "fecha_hasta": manana}, timeout=5)
+    check("voucher para un slot inexistente se rechaza", res.status_code == 400, res.text)
+    res = admin.post(url_vouchers, json={"slot_num": 1, "codigos": ["12AB34"], "fecha_desde": hoy,
+                                            "fecha_hasta": manana}, timeout=5)
+    check("codigo no numerico se rechaza", res.status_code == 400, res.text)
+    creados = admin.post(url_vouchers, json={"slot_num": 1, "cantidad": 2, "fecha_desde": hoy,
+                                                "fecha_hasta": manana}, timeout=5).json()
+    codigos = [v["codigo"] for v in creados] if isinstance(creados, list) else []
+    check("2 vouchers numericos generados", len(codigos) == 2 and all(c.isdigit() and len(c) == 8 for c in codigos),
+          creados)
+    admin.post(url_vouchers, json={"slot_num": 1, "codigos": ["99990000"], "fecha_desde": "2099-01-01",
+                                      "fecha_hasta": "2099-01-02"}, timeout=5)
+    sync()
+    check("la maquina baja los 3 vouchers", local_db("SELECT COUNT(*) FROM vouchers")[0][0] == 3,
+          local_db("SELECT * FROM vouchers"))
+
+    stock_antes = local_stock(1)
+    calls_before = len(pos_calls)
+    res = pagar_voucher(crear_venta(1)["id"], "00000000")
+    check("codigo inexistente: VOUCHER_INVALIDO", res.get("motivo") == "VOUCHER_INVALIDO", res)
+    res = pagar_voucher(crear_venta(2)["id"], codigos[0])
+    check("voucher de otro slot: VOUCHER_OTRO_SLOT", res.get("motivo") == "VOUCHER_OTRO_SLOT", res)
+    res = pagar_voucher(crear_venta(1)["id"], "99990000")
+    check("voucher fuera de periodo: VOUCHER_NO_VIGENTE", res.get("motivo") == "VOUCHER_NO_VIGENTE", res)
+    venta = crear_venta(1)
+    res = pagar_voucher(venta["id"], codigos[0])
+    check("venta con voucher aceptada", res.get("estado") == "A" and res.get("metodo_pago") == "voucher", res)
+    check("con voucher no se llama al POS", len(pos_calls) == calls_before)
+    check("stock descontado", local_stock(1) == stock_antes - 1, local_stock(1))
+    res = pagar_voucher(crear_venta(1)["id"], codigos[0])
+    check("reusar el voucher: VOUCHER_USADO", res.get("motivo") == "VOUCHER_USADO", res)
+
+    sync()
+    v = mysql(f"SELECT estado, venta_uuid FROM vouchers WHERE codigo='{codigos[0]}'")
+    check("la api marca el voucher usado por la venta", v == [["U", venta["uuid"]]], v)
+    check("venta con voucher subida a la api",
+          ventas_api(f"uuid='{venta['uuid']}'") == [[venta["uuid"], "A", "voucher", "6000"]], ventas_api())
+
+    vid = [x["id"] for x in creados if x["codigo"] == codigos[1]][0]
+    res = admin.delete(f"{url_vouchers}/{vid}", timeout=5)
+    check("anular voucher desde el admin", res.status_code == 200 and res.json().get("estado") == "A", res.text)
+    sync()
+    locales = [r[0] for r in local_db("SELECT codigo FROM vouchers")]
+    check("el anulado se borra de la maquina, el usado se conserva",
+          codigos[1] not in locales and codigos[0] in locales, locales)
+
+    for _ in range(5):
+        pagar_voucher(crear_venta(1)["id"], "11111111")
+    res = pagar_voucher(crear_venta(1)["id"], "99990000")
+    check("5 codigos inexistentes seguidos bloquean el canje", res.get("motivo") == "VOUCHER_BLOQUEADO", res)
 
     log("8. Sin stock local: no se registra ni se cobra")
     local_db("UPDATE stock_slots SET stock = 0 WHERE slot_num = 2")

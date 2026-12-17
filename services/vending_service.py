@@ -2,7 +2,7 @@ from env import BANCARD_API_URL, APP_PLATFORM, MODO_RELES
 import requests
 import logging
 import time
-from services import stock_service, venta_local_service, evento_service
+from services import stock_service, venta_local_service, evento_service, voucher_service
 from services.venta_local_service import VentaError
 from services.stock_sync_service import request_sync
 
@@ -156,8 +156,8 @@ def _error_pos(res, medio, paso):
     return _error(_MENSAJES[motivo].format(medio=medio), res.status_code, motivo,
                   paso=paso, bancard_response=res.text)
 
-def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
-    """Cobra con el POS, despacha y confirma la venta local."""
+def confirm_vending_card(vending_id, metodo_pago="TARJETA", codigo_voucher=None):
+    """Cobra con el POS (o canjea el voucher), despacha y confirma la venta local."""
     try:
         venta_local_service.tomar_venta(vending_id)
     except VentaError as e:
@@ -172,7 +172,9 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
     monto = int(float(venta['precio_venta']))
 
     try:
-        if metodo_pago == "qr":
+        if metodo_pago == "voucher":
+            error = _cobrar_voucher(vending_id, venta['slot_num'], codigo_voucher)
+        elif metodo_pago == "qr":
             error = _cobrar_qr(vending_id, monto)
         else:
             error = _cobrar_tarjeta(vending_id, monto)
@@ -190,6 +192,8 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
             # Bancard respondio pero no aprobo: el tipo/nivel del evento depende
             # de si fue el cliente, el banco o el POS
             tipo, nivel = _EVENTO_POR_MOTIVO.get(error["motivo"], ("BANCARD_ERROR", "ERROR"))
+            if metodo_pago == "voucher":
+                tipo, nivel = "VOUCHER_RECHAZO", "INFO"
             evento_service.registrar(tipo, error["message"], nivel=nivel,
                                      venta_id=vending_id, detalle={"metodo_pago": metodo_pago, **error})
 
@@ -209,6 +213,16 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA"):
     venta = venta_local_service.finalizar_venta(vending_id, "A", metodo_pago, notas)
     request_sync()
     return {**venta, "despacho": despacho}
+
+def _cobrar_voucher(vending_id, slot_num, codigo):
+    """Canjea el voucher localmente (no usa el POS ni la api). None si se canjeo, o el error."""
+    if not voucher_service.normalizar(codigo):
+        return _error("Ingrese el código del voucher", 400, voucher_service.MOTIVO_INVALIDO)
+    motivo = voucher_service.canjear(codigo, vending_id, slot_num)
+    if motivo is None:
+        return None
+    status = 429 if motivo == voucher_service.MOTIVO_BLOQUEADO else 400
+    return _error(voucher_service.MENSAJES[motivo], status, motivo)
 
 def _cobrar_qr(vending_id, monto):
     """Retorna None si el pago fue aprobado, o el error."""
