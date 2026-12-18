@@ -121,8 +121,10 @@ como evento `BANCARD_LENTO` (WARNING).
 
 `CANCELADO` / `RECHAZADO` / `ERROR_POS` salen de buscar palabras en la respuesta del POS
 (`_PALABRAS_CANCELADO` y `_PALABRAS_RECHAZADO` en `services/vending_service.py`). Lo que no
-matchea ninguna queda como `ERROR_POS`: si aparecen cancelaciones o rechazos ahi, agregar
-la palabra que traiga la respuesta.
+matchea ninguna depende del paso: en `venta-qr` y `venta-ux` (el POS espera al cliente) queda
+como `CANCELADO`, porque lo normal es que no se escaneo el QR o no se paso la tarjeta; en
+`descuento` (la tarjeta ya se leyo) queda como `ERROR_POS`. La respuesta del POS queda en el
+detalle del evento: si aparecen errores reales del POS como `CANCELADO`, agregar palabras.
 
 ### Ventas locales
 La venta se registra y ejecuta completa en la maquina (tabla `ventas_locales`), sin llamar a la api:

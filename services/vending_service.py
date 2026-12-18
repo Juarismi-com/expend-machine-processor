@@ -117,8 +117,10 @@ MOTIVO_SIN_CONEXION = "SIN_CONEXION"  # no se pudo conectar con el POS
 MOTIVO_ERROR_INTERNO = "ERROR_INTERNO"  # fallo de la maquina (config del slot, venta invalida, excepcion)
 
 # Palabras que se buscan en la respuesta del POS (en minusculas) para saber si
-# fue el cliente o el banco. AJUSTAR con respuestas reales del POS: lo que no
-# matchea ninguna cae en ERROR_POS.
+# fue el cliente o el banco. AJUSTAR con respuestas reales del POS. Lo que no
+# matchea ninguna depende del paso: mientras el POS espera al cliente (venta-qr,
+# venta-ux) lo normal es que no haya escaneado el QR o pasado la tarjeta, asi
+# que cae en CANCELADO; en el paso de descuento (tarjeta ya leida) cae en ERROR_POS.
 _PALABRAS_CANCELADO = ("cancel", "abort", "expir", "tiempo", "timeout", "time out")
 _PALABRAS_RECHAZADO = ("rechaz", "denegad", "declin", "deneg", "insuficiente", "no aprobad",
                        "no autorizad", "pin incorrecto", "tarjeta invalida", "tarjeta vencida")
@@ -131,30 +133,40 @@ _EVENTO_POR_MOTIVO = {
 }
 
 _MENSAJES = {
-    MOTIVO_CANCELADO: "El pago con {medio} no se completó (cancelado o sin respuesta del cliente)",
+    MOTIVO_CANCELADO: "El pago con {medio} no se completó ({accion_cliente})",
     MOTIVO_RECHAZADO: "El pago con {medio} fue rechazado",
     MOTIVO_ERROR_POS: "Error del POS de Bancard al cobrar con {medio}",
 }
+
+# que no hizo el cliente, para el mensaje de CANCELADO
+_ACCION_CLIENTE = {
+    "QR": "no se escaneó el QR o se canceló",
+    "tarjeta": "no se pasó la tarjeta o se canceló",
+}
+
+# pasos en los que el POS espera al cliente: una respuesta no reconocida se toma
+# como que el cliente no completo el pago
+_PASOS_ESPERA_CLIENTE = ("venta-qr", "venta-ux")
 
 
 def _error(message, status, motivo=MOTIVO_ERROR_INTERNO, **extra):
     # bancard_status: codigo HTTP del POS (o el nuestro si no se llego a cobrar)
     return {"message": message, "motivo": motivo, "bancard_status": status, **extra}
 
-def _clasificar_rechazo(texto):
-    """Motivo de una respuesta no aprobada del POS, segun el cuerpo de la respuesta."""
+def _clasificar_rechazo(texto, paso):
+    """Motivo de una respuesta no aprobada del POS, segun el cuerpo de la respuesta y el paso."""
     texto = (texto or "").lower()
     if any(p in texto for p in _PALABRAS_CANCELADO):
         return MOTIVO_CANCELADO
     if any(p in texto for p in _PALABRAS_RECHAZADO):
         return MOTIVO_RECHAZADO
-    return MOTIVO_ERROR_POS
+    return MOTIVO_CANCELADO if paso in _PASOS_ESPERA_CLIENTE else MOTIVO_ERROR_POS
 
 def _error_pos(res, medio, paso):
     """Error para una respuesta no-200 del POS, clasificada por motivo."""
-    motivo = _clasificar_rechazo(res.text)
-    return _error(_MENSAJES[motivo].format(medio=medio), res.status_code, motivo,
-                  paso=paso, bancard_response=res.text)
+    motivo = _clasificar_rechazo(res.text, paso)
+    mensaje = _MENSAJES[motivo].format(medio=medio, accion_cliente=_ACCION_CLIENTE.get(medio, "se canceló"))
+    return _error(mensaje, res.status_code, motivo, paso=paso, bancard_response=res.text)
 
 def confirm_vending_card(vending_id, metodo_pago="TARJETA", codigo_voucher=None):
     """Cobra con el POS (o canjea el voucher), despacha y confirma la venta local."""
