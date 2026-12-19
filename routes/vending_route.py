@@ -1,5 +1,5 @@
 from flask import Blueprint, request, jsonify
-from services.vending_service import create_pending_vending, confirm_vending_card
+from services.vending_service import create_pending_vending, confirm_vending_card, reportar_no_recibido
 from services import venta_local_service
 bp = Blueprint('vending', __name__)
 
@@ -23,6 +23,15 @@ def create_vending():
     body, status = create_pending_vending(int(slot_num))
     return jsonify(body), status
 
+
+
+@bp.route("/<int:vending_id>/no-recibido", methods=['POST', 'OPTIONS'])
+def no_recibido(vending_id):
+    """El cliente avisa desde la pantalla que no recibio el producto (evento NO_RECIBIDO)."""
+    if request.method != 'POST':
+        return "pass"
+    body, status = reportar_no_recibido(vending_id)
+    return jsonify(body), status
 
 
 @bp.route("/<int:vending_id>/<string:metodo_pago>", methods=['PATCH','OPTIONS'])

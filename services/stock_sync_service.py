@@ -8,6 +8,7 @@ import env
 from env import API_URL, MACHINE_ID
 from database.conn import connect
 from services import evento_service, voucher_service
+from services.despacho_config import SENSOR_CAIDA
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +227,8 @@ def _push_local(conn):
 
     res = requests.put(
         _sync_url(),
-        json={"slots": slots, "reposiciones_aplicadas": pendientes},
+        # sensor_caida: el admin muestra las maquinas sin sensor (sin trabas detectables)
+        json={"slots": slots, "reposiciones_aplicadas": pendientes, "sensor_caida": SENSOR_CAIDA},
         timeout=SYNC_TIMEOUT,
     )
     res.raise_for_status()

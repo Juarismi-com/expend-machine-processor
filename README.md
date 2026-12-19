@@ -54,6 +54,25 @@ unidad de stock por venta, haya reintento o no. Cada reintento (o reintento omit
 evento `DESPACHO_REINTENTO` (`WARNING` si entrego, `ERROR` si no) y la respuesta de la venta trae
 `despacho.reintentos`. Se configura con `DESPACHO_REINTENTOS` en `services/vending_service.py`.
 
+### Maquinas sin sensor de caida
+En el `env.py` de la maquina:
+```python
+SENSOR_CAIDA = False
+ESPIRAL_SEGUNDOS_SIN_SENSOR = 3   # calibrar: una sola vuelta de espiral
+```
+Sin sensor la espiral gira siempre `ESPIRAL_SEGUNDOS_SIN_SENSOR`, no se lee el pin del sensor
+(quedaria flotando y daria lecturas al azar), **no se reintenta** (entregaria otro producto) y la
+venta queda como entregada sin confirmar (`despacho.sin_sensor = true`). La maquina informa
+`sensor_caida` en el stock-sync y el admin la marca como "sin sensor".
+
+Para calibrar el tiempo: `GET /slots/<slot_num>` gira lo mismo que una venta; ajustar hasta que la
+espiral de exactamente una vuelta. Por defecto (sin definir) `SENSOR_CAIDA = True`.
+
+### "No recibi mi producto"
+`POST /vending/<id>/no-recibido`: la pantalla lo llama cuando el cliente toca el boton despues de
+una venta cobrada. Registra el evento `NO_RECIBIDO` (uno por venta) que el admin cuenta como traba.
+No devuelve dinero ni cambia la venta. Es la unica señal de traba en las maquinas sin sensor.
+
 ### Despacho forzado (destrabar un producto atascado)
 En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el producto, o hasta
 `ESPIRAL_TIEMPO_SEGUNDOS`. Si el producto queda atascado (en la espiral o tapando el sensor), un

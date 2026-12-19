@@ -6,6 +6,7 @@ from flask import Blueprint, jsonify, request
 import env
 from env import APP_PLATFORM, MODO_RELES, AUTH_TOKEN
 from services import stock_service
+from services.despacho_config import SENSOR_CAIDA, segundos_despacho
 
 slot_bp = Blueprint('slots', __name__)
 logger = logging.getLogger(__name__)
@@ -62,8 +63,10 @@ def get_slot_by_slot_id(slot_num):
     if slot['fila'] is None or slot['columna'] is None:
         return jsonify({"error": "Slot sin fila/columna configurada"}), 409
 
+    # mismo giro que una venta: sirve para calibrar ESPIRAL_SEGUNDOS_SIN_SENSOR
+    segundos = segundos_despacho()
     try:
-        _activar(slot['fila'], slot['columna'], 5)
+        sensor = _activar(slot['fila'], slot['columna'], segundos)
     except Exception as e:
         return jsonify({"error": "Error al activar el slot", "details": str(e)}), 500
 
@@ -71,7 +74,10 @@ def get_slot_by_slot_id(slot_num):
         "status": "ok",
         "slot_num": slot_num,
         "fila": slot['fila'],
-        "columna": slot['columna']
+        "columna": slot['columna'],
+        "segundos": segundos,
+        "sensor_caida": SENSOR_CAIDA,
+        "detectado": sensor["detectado"] if sensor else None,
     })
 
 

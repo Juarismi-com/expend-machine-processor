@@ -2,6 +2,7 @@ import RPi.GPIO as GPIO
 import time
 import logging
 from env import PIN_INTRARROJO
+from services.despacho_config import SENSOR_CAIDA
 
 # Configuración del logger
 logging.basicConfig(
@@ -68,6 +69,8 @@ def sensor_tapado(modo_high):
     modo_high: misma logica de lectura que activar_espilar_en_high (MODO_RELES == 1);
     si no, la de activar_espiral_en_low.
     """
+    if not SENSOR_CAIDA:
+        return False
     pin_sensor = PIN_INTRARROJO
     try:
         GPIO.setmode(GPIO.BCM)
@@ -110,12 +113,21 @@ def _girar(detecta, umbral, tiempo_maximo, sensor_bloqueado):
 
 
 def _resultado(detectado, sensor_bloqueado, sensor_liberado):
-    """detectado es None cuando el sensor estaba bloqueado (no se puede saber si cayo)."""
+    """detectado es None cuando el sensor estaba bloqueado o la maquina no tiene
+    sensor (no se puede saber si cayo)."""
+    if not SENSOR_CAIDA:
+        return {"detectado": None, "sensor_bloqueado": False, "sensor_liberado": False, "sin_sensor": True}
     return {
         "detectado": None if sensor_bloqueado else detectado,
         "sensor_bloqueado": sensor_bloqueado,
         "sensor_liberado": sensor_liberado,
     }
+
+
+def _sin_sensor():
+    """Sin sensor no se lee el pin (quedaria flotando y daria lecturas al azar):
+    nunca detecta, asi que la espiral gira el tiempo completo."""
+    return False
 
 
 def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, forzado=False):
@@ -134,13 +146,19 @@ def activar_espilar_en_high(pin_fila, pin_columna, tiempo_maximo=5, forzado=Fals
         # Configurar relés y sensor con pull-down
         GPIO.setup(pin_fila, GPIO.OUT, initial=GPIO.HIGH)
         GPIO.setup(pin_columna, GPIO.OUT, initial=GPIO.HIGH)
-        GPIO.setup(pin_sensor, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
 
-        def detecta():
-            return bool(GPIO.input(pin_sensor))
+        if SENSOR_CAIDA:
+            GPIO.setup(pin_sensor, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+
+            def detecta():
+                return bool(GPIO.input(pin_sensor))
+        else:
+            detecta = _sin_sensor
 
         # Leer estado inicial del sensor antes de activar relés
-        if forzado:
+        if not SENSOR_CAIDA:
+            logger.info("Maquina sin sensor de caida: giro fijo de %s segundos", tiempo_maximo)
+        elif forzado:
             sensor_bloqueado = _sensor_bloqueado(detecta)
             logger.warning("Despacho forzado: sensor %s", "bloqueado, se ignora" if sensor_bloqueado else "libre")
         else:
@@ -182,13 +200,17 @@ def activar_espiral_en_low(pin_fila, pin_columna, tiempo_maximo=20, forzado=Fals
     try:
         init_gpio()
 
-        # El sensor se configura antes que los relés para leerlo con la espiral quieta
-        GPIO.setup(pin_sensor, GPIO.IN)
+        if SENSOR_CAIDA:
+            # El sensor se configura antes que los relés para leerlo con la espiral quieta
+            GPIO.setup(pin_sensor, GPIO.IN)
 
-        def detecta():
-            return GPIO.input(pin_sensor) == GPIO.LOW
+            def detecta():
+                return GPIO.input(pin_sensor) == GPIO.LOW
+        else:
+            detecta = _sin_sensor
+            logger.info("Maquina sin sensor de caida: giro fijo de %s segundos", tiempo_maximo)
 
-        if forzado:
+        if forzado and SENSOR_CAIDA:
             sensor_bloqueado = _sensor_bloqueado(detecta)
             logger.warning("Despacho forzado: sensor %s", "bloqueado, se ignora" if sensor_bloqueado else "libre")
 

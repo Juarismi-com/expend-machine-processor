@@ -33,6 +33,17 @@ def registrar(tipo, mensaje, nivel="ERROR", venta_id=None, detalle=None):
         logger.exception("No se pudo registrar el evento %s: %s", tipo, mensaje)
 
 
+def existe(tipo, venta_id):
+    """True si ya hay un evento de ese tipo para la venta local."""
+    with closing(connect()) as conn:
+        row = conn.execute(
+            """SELECT 1 FROM eventos e JOIN ventas_locales v ON v.uuid = e.venta_uuid
+               WHERE e.tipo = ? AND v.id = ? LIMIT 1""",
+            (tipo, venta_id),
+        ).fetchone()
+    return row is not None
+
+
 def pendientes(conn, desde_id, limit):
     return conn.execute(
         """SELECT id, uuid, nivel, tipo, mensaje, detalle, venta_uuid, fecha

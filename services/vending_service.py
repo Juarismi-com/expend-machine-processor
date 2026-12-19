@@ -5,6 +5,7 @@ import time
 from services import stock_service, venta_local_service, evento_service, voucher_service
 from services.venta_local_service import VentaError
 from services.stock_sync_service import request_sync
+from services.despacho_config import SENSOR_CAIDA, segundos_despacho
 
 # Configuración de logging
 logger = logging.getLogger(__name__)
@@ -18,7 +19,6 @@ DEFAULT_TIMEOUT = 20
 BANCARD_CONNECT_TIMEOUT = 10
 # Una respuesta de Bancard que tarda mas que esto queda registrada como evento (WARNING)
 BANCARD_LENTO_SEGUNDOS = 60
-ESPIRAL_TIEMPO_SEGUNDOS = 5
 # Si el sensor no ve caer el producto se gira una vez mas (producto trabado en
 # la punta de la espiral). Uno solo: si el producto si cayo y el sensor no lo
 # vio, cada reintento entrega otro producto.
@@ -47,11 +47,13 @@ def _activar_rele(fila, columna):
         logger.warning("Relé NO activado: APP_PLATFORM='%s' (debe ser 'raspberry')", APP_PLATFORM)
         return None
 
-    logger.info("Activando relé: fila=%s columna=%s modo=%s", fila, columna, MODO_RELES)
+    segundos = segundos_despacho()
+    logger.info("Activando relé: fila=%s columna=%s modo=%s segundos=%s sensor=%s",
+                fila, columna, MODO_RELES, segundos, SENSOR_CAIDA)
     if MODO_RELES == 1:
-        resultado = activar_espilar_en_high(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
+        resultado = activar_espilar_en_high(fila, columna, segundos)
     else:
-        resultado = activar_espiral_en_low(fila, columna, ESPIRAL_TIEMPO_SEGUNDOS)
+        resultado = activar_espiral_en_low(fila, columna, segundos)
     logger.info("Relé activado: fila=%s columna=%s resultado=%s", fila, columna, resultado)
     return resultado
 
@@ -70,6 +72,9 @@ def _despachar(fila, columna, slot_num, vending_id=None):
     y el cliente pagaba sin recibir nada sin que nadie se enterara. Ahora el
     resultado vuelve al front y queda en las notas de la venta (se sincronizan
     a la api).
+
+    En una maquina sin sensor (SENSOR_CAIDA = False) se gira una vez el tiempo
+    fijo y se toma como entregado sin confirmar ("sin_sensor": True).
 
     Si el motor giro pero el sensor no vio la caida, se gira hasta
     DESPACHO_REINTENTOS veces mas, salvo que el sensor este tapado (algo quedo
@@ -125,6 +130,9 @@ def _despachar(fila, columna, slot_num, vending_id=None):
                                           "reintentos": reintentos, "intentos": intentos,
                                           "sin_reintento": motivo_sin_reintento})
 
+    if _sin_sensor(resultado):
+        # sin sensor no se sabe si cayo: se toma como entregado sin confirmar
+        return {"entregado": True, "motivo": None, "reintentos": 0, "sin_sensor": True}
     if _entregado(resultado):
         return {"entregado": True, "motivo": None, "reintentos": reintentos}
 
@@ -138,9 +146,13 @@ def _despachar(fila, columna, slot_num, vending_id=None):
         motivo += f" (sin reintento: {motivo_sin_reintento})"
     return {"entregado": False, "motivo": motivo, "reintentos": reintentos}
 
+def _sin_sensor(resultado):
+    return bool(resultado and resultado.get("sin_sensor"))
+
 def _entregado(resultado):
-    # None: no hay motor (fuera de la raspberry), se toma como entregado
-    return resultado is None or bool(resultado.get("detectado"))
+    # None: no hay motor (fuera de la raspberry), se toma como entregado.
+    # Sin sensor tampoco se reintenta: girar de nuevo entregaria otro producto.
+    return resultado is None or _sin_sensor(resultado) or bool(resultado.get("detectado"))
 
 def _bancard_post(url, payload, vending_id):
     """POST a Bancard: espera la respuesta del POS sin limite. Los fallos de
@@ -360,3 +372,27 @@ def _cobrar_tarjeta(vending_id, monto):
     logger.warning("Paso 2 tarjeta fallido (vending_id=%s status=%s): %s",
                    vending_id, res_paso2.status_code, res_paso2.text)
     return _error_pos(res_paso2, "tarjeta", "descuento")
+
+
+def reportar_no_recibido(vending_id):
+    """El cliente avisa desde la pantalla que no recibio el producto de una venta cobrada.
+
+    Queda como evento NO_RECIBIDO (se sube a la api y cuenta como traba). No devuelve
+    dinero ni cambia la venta: es el aviso para revisar el slot y contactar al cliente.
+    Un solo aviso por venta. Retorna (body, status).
+    """
+    venta = venta_local_service.get_venta(vending_id)
+    if venta is None:
+        return {"message": "Venta no encontrada"}, 404
+    if venta["estado"] != "A":
+        return {"message": "La venta no fue cobrada"}, 409
+    if evento_service.existe("NO_RECIBIDO", vending_id):
+        return {"registrado": True, "ya_registrado": True}, 200
+
+    evento_service.registrar(
+        "NO_RECIBIDO", "El cliente indico en la pantalla que no recibio el producto",
+        nivel="WARNING", venta_id=vending_id,
+        detalle={"slot_num": venta["slot_num"], "metodo_pago": venta.get("metodo_pago"),
+                 "sin_sensor": not SENSOR_CAIDA, "notas": venta.get("notas")})
+    request_sync()
+    return {"registrado": True, "ya_registrado": False}, 200
