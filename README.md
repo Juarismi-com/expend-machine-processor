@@ -46,6 +46,14 @@ La fila/columna de cada slot (pines BCM de los reles) se configura en el admin
 
 En el kiosko: menu "Configuración GPIO" (ver, sincronizar ahora y probar).
 
+### Reintento automatico del despacho
+Si el motor gira pero el sensor no detecta la caida, la maquina espera 1 s y gira **una vez mas**
+(producto trabado en la punta de la espiral). No reintenta si el sensor quedo tapado (algo delante
+del sensor: otro giro podria entregar un segundo producto) ni si el motor fallo. Se descuenta una
+unidad de stock por venta, haya reintento o no. Cada reintento (o reintento omitido) queda como
+evento `DESPACHO_REINTENTO` (`WARNING` si entrego, `ERROR` si no) y la respuesta de la venta trae
+`despacho.reintentos`. Se configura con `DESPACHO_REINTENTOS` en `services/vending_service.py`.
+
 ### Despacho forzado (destrabar un producto atascado)
 En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el producto, o hasta
 `ESPIRAL_TIEMPO_SEGUNDOS`. Si el producto queda atascado (en la espiral o tapando el sensor), un

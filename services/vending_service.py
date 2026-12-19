@@ -19,9 +19,14 @@ BANCARD_CONNECT_TIMEOUT = 10
 # Una respuesta de Bancard que tarda mas que esto queda registrada como evento (WARNING)
 BANCARD_LENTO_SEGUNDOS = 60
 ESPIRAL_TIEMPO_SEGUNDOS = 5
+# Si el sensor no ve caer el producto se gira una vez mas (producto trabado en
+# la punta de la espiral). Uno solo: si el producto si cayo y el sensor no lo
+# vio, cada reintento entrega otro producto.
+DESPACHO_REINTENTOS = 1
+DESPACHO_PAUSA_REINTENTO_SEGUNDOS = 1
 
 if (APP_PLATFORM == "raspberry"):
-    from services.slot_service import activar_espiral_en_low, activar_espilar_en_high
+    from services.slot_service import activar_espiral_en_low, activar_espilar_en_high, sensor_tapado
 
 
 # La venta se ejecuta completa en la maquina (sqlite local): no depende de la api.
@@ -50,31 +55,92 @@ def _activar_rele(fila, columna):
     logger.info("Relé activado: fila=%s columna=%s resultado=%s", fila, columna, resultado)
     return resultado
 
-def _despachar(fila, columna, slot_num):
-    """Despacha el producto ya cobrado. Retorna {"entregado": bool, "motivo": str|None}.
+def _sensor_tapado():
+    """True si el sensor de caida esta tapado con la espiral quieta. False fuera de la raspberry."""
+    if APP_PLATFORM != "raspberry":
+        return False
+    return sensor_tapado(MODO_RELES == 1)
+
+def _despachar(fila, columna, slot_num, vending_id=None):
+    """Despacha el producto ya cobrado.
+
+    Retorna {"entregado": bool, "motivo": str|None, "reintentos": int}.
 
     Antes un fallo del motor solo quedaba en el log: la venta quedaba aceptada
     y el cliente pagaba sin recibir nada sin que nadie se enterara. Ahora el
     resultado vuelve al front y queda en las notas de la venta (se sincronizan
     a la api).
+
+    Si el motor giro pero el sensor no vio la caida, se gira hasta
+    DESPACHO_REINTENTOS veces mas, salvo que el sensor este tapado (algo quedo
+    delante: girar de nuevo puede entregar un segundo producto). Un fallo del
+    motor no se reintenta.
     """
     try:
         resultado = _activar_rele(fila, columna)
     except Exception as e:
         # el motor no giro: el producto sigue en el slot, no se descuenta stock
         logger.exception("Error al activar relé (fila=%s columna=%s)", fila, columna)
-        return {"entregado": False, "motivo": f"Fallo del motor: {e}"}
+        return {"entregado": False, "motivo": f"Fallo del motor: {e}", "reintentos": 0}
 
+    # Se descuenta una unidad por venta, con o sin reintento: el producto
+    # salio o quedo trabado, en los dos casos ya no se puede vender.
     if not stock_service.descontar_stock(slot_num):
         logger.warning("No se pudo descontar stock local (slot_num=%s)", slot_num)
 
-    if resultado is None or resultado.get("detectado"):
-        return {"entregado": True, "motivo": None}
+    intentos = [resultado]
+    reintentos = 0
+    motivo_sin_reintento = None
+    while not _entregado(resultado) and reintentos < DESPACHO_REINTENTOS:
+        time.sleep(DESPACHO_PAUSA_REINTENTO_SEGUNDOS)
+        try:
+            tapado = _sensor_tapado()
+        except Exception as e:
+            logger.exception("No se pudo leer el sensor antes de reintentar (slot_num=%s)", slot_num)
+            motivo_sin_reintento = f"no se pudo leer el sensor: {e}"
+            break
+        if tapado:
+            motivo_sin_reintento = "sensor tapado"
+            break
+
+        reintentos += 1
+        logger.warning("Sensor no detecto la caida (slot_num=%s): reintento %s/%s",
+                       slot_num, reintentos, DESPACHO_REINTENTOS)
+        try:
+            resultado = _activar_rele(fila, columna)
+        except Exception as e:
+            logger.exception("Error al activar relé en el reintento (fila=%s columna=%s)", fila, columna)
+            resultado = {"detectado": False, "error": str(e)}
+        intentos.append(resultado)
+
+    if motivo_sin_reintento or reintentos:
+        entregado = _entregado(resultado)
+        if motivo_sin_reintento:
+            mensaje = f"No se reintento el despacho: {motivo_sin_reintento}"
+        else:
+            mensaje = f"Reintento de despacho ({reintentos}): {'entregado' if entregado else 'sin entrega'}"
+        evento_service.registrar("DESPACHO_REINTENTO", mensaje,
+                                 nivel="WARNING" if entregado else "ERROR", venta_id=vending_id,
+                                 detalle={"slot_num": slot_num, "fila": fila, "columna": columna,
+                                          "reintentos": reintentos, "intentos": intentos,
+                                          "sin_reintento": motivo_sin_reintento})
+
+    if _entregado(resultado):
+        return {"entregado": True, "motivo": None, "reintentos": reintentos}
 
     # El motor giro pero el sensor no vio caer el producto (atascado, o el
-    # sensor no lo detecto). El stock se descuenta igual que antes.
-    logger.warning("Sensor no detecto la caida (slot_num=%s): %s", slot_num, resultado)
-    return {"entregado": False, "motivo": "El sensor no detecto la caida del producto"}
+    # sensor no lo detecto)
+    logger.warning("Sensor no detecto la caida (slot_num=%s reintentos=%s): %s", slot_num, reintentos, resultado)
+    motivo = "El sensor no detecto la caida del producto"
+    if reintentos:
+        motivo += f" (tras {reintentos} reintento{'s' if reintentos > 1 else ''})"
+    elif motivo_sin_reintento:
+        motivo += f" (sin reintento: {motivo_sin_reintento})"
+    return {"entregado": False, "motivo": motivo, "reintentos": reintentos}
+
+def _entregado(resultado):
+    # None: no hay motor (fuera de la raspberry), se toma como entregado
+    return resultado is None or bool(resultado.get("detectado"))
 
 def _bancard_post(url, payload, vending_id):
     """POST a Bancard: espera la respuesta del POS sin limite. Los fallos de
@@ -214,7 +280,7 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA", codigo_voucher=None)
         request_sync()
         return error
 
-    despacho = _despachar(slot['fila'], slot['columna'], venta['slot_num'])
+    despacho = _despachar(slot['fila'], slot['columna'], venta['slot_num'], vending_id)
     # la venta queda aceptada (el pago ya se cobro); si no se confirmo la
     # entrega queda anotado para revisarla o devolver el dinero
     notas = None if despacho["entregado"] else f"COBRADA SIN ENTREGA CONFIRMADA: {despacho['motivo']}"

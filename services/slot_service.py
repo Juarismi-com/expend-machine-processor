@@ -62,6 +62,25 @@ def _sensor_bloqueado(detecta):
     return True
 
 
+def sensor_tapado(modo_high):
+    """True si el sensor de caida esta tapado con la espiral quieta (algo delante del sensor).
+
+    modo_high: misma logica de lectura que activar_espilar_en_high (MODO_RELES == 1);
+    si no, la de activar_espiral_en_low.
+    """
+    pin_sensor = PIN_INTRARROJO
+    try:
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setwarnings(True)
+        if modo_high:
+            GPIO.setup(pin_sensor, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+            return _sensor_bloqueado(lambda: bool(GPIO.input(pin_sensor)))
+        GPIO.setup(pin_sensor, GPIO.IN)
+        return _sensor_bloqueado(lambda: GPIO.input(pin_sensor) == GPIO.LOW)
+    finally:
+        GPIO.cleanup(pin_sensor)
+
+
 def _girar(detecta, umbral, tiempo_maximo, sensor_bloqueado):
     """Gira hasta que el sensor detecta la caida (umbral lecturas seguidas) o hasta tiempo_maximo.
 
