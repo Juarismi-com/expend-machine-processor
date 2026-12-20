@@ -180,3 +180,6 @@ cert.pem
 key.pem
 # datos de pruebas locales
 scripts/local_test/.data/
+# actualizacion a pedido (services/auto_update_service.py)
+.update_pending
+.update_attempts

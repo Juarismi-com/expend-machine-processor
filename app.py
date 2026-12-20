@@ -7,6 +7,7 @@ from routes.stock_route import bp as stock_bp
 from database.conn import close_db
 from database.migrate import run_migrations
 from services.stock_sync_service import start_stock_sync
+from services.remoto_service import start_remoto
 from env import APP_DEBUG, AUTH_TOKEN
 import subprocess
 import re
@@ -44,6 +45,8 @@ app.register_blueprint(stock_bp, url_prefix="/stock")
 # Con --debug el reloader carga la app dos veces: solo arranca en el proceso hijo
 if not app.debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
     start_stock_sync()
+    # canal remoto con la api: pedidos de la pantalla, actualizacion a pedido y logs
+    start_remoto()
 
 # Muestra el listado de rutas configuradas 
 with app.app_context():

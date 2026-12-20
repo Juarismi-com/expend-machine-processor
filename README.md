@@ -304,3 +304,23 @@ pip show requests
 Ver todos los pquetes instalados en env
 pip list
 ```
+
+### Canal remoto con la api (services/remoto_service.py)
+El processor mantiene una consulta abierta con la api (long-poll de 20 s) para:
+- **Ventas sin red local**: si la pantalla no llega a `http://IP:5001` (aislamiento del wifi,
+  otra red, etc.) pero los dos tienen internet, la pantalla deja sus pedidos en la api y el
+  processor los ejecuta contra su servidor local. Solo rutas de venta y consulta
+  (`GET /`, `GET /stock/`, `POST /stock/sync`, `POST /vending/`, `PATCH /vending/<id>/ux|qr|voucher`,
+  `POST /vending/<id>/no-recibido`); las de prueba de motores y despacho forzado no pasan.
+  El admin lo muestra como "Responde por la API".
+- **Actualizacion a pedido**: boton "Actualizar ahora" en el admin (pestaña Estado). Espera a que
+  no haya ventas en curso, hace `git fetch` + `merge --ff-only` como el usuario del servicio y
+  termina el proceso para que systemd lo levante con la version nueva (`run.sh` instala
+  dependencias). Si la version nueva no arranca en 3 intentos, `run.sh` vuelve al commit anterior.
+  La actualizacion nocturna (03:30) sigue igual.
+- **Estado y logs**: commit, red (interfaces, wifi, ahorro de energia) y los logs del processor
+  (nivel INFO o mas, sin cada pedido HTTP) se ven en el admin. La api guarda las ultimas 24 h,
+  en memoria: un redeploy de la api borra lo anterior. Al arrancar tambien manda lo ultimo del
+  registro del sistema si el usuario `rasp` puede leerlo (grupo `systemd-journal` o `adm`).
+
+`PROCESSOR_PORT` (variable de entorno o `env.py`, por defecto 5001) es el puerto del servidor local.
