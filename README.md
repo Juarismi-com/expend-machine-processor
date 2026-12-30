@@ -71,7 +71,16 @@ espiral de exactamente una vuelta. Por defecto (sin definir) `SENSOR_CAIDA = Tru
 ### "No recibi mi producto"
 `POST /vending/<id>/no-recibido`: la pantalla lo llama cuando el cliente toca el boton despues de
 una venta cobrada. Registra el evento `NO_RECIBIDO` (uno por venta) que el admin cuenta como traba.
-No devuelve dinero ni cambia la venta. Es la unica señal de traba en las maquinas sin sensor.
+No devuelve dinero. Es la unica señal de traba en las maquinas sin sensor.
+
+Ademas gira la espiral **una vez mas** (una sola por venta, sin descontar stock) si se cumple todo:
+- la venta se cobro y el sensor no vio caer el producto (tampoco en el reintento automatico),
+- es la ultima venta: no hay otra posterior cobrada o en curso,
+- no pasaron mas de 3 minutos desde que se concreto el pago (`REINTENTO_CLIENTE_SEGUNDOS`),
+- el sensor no esta tapado.
+
+La respuesta trae `reintento: {realizado, entregado}` y el giro queda como evento
+`DESPACHO_REINTENTO` con `pedido_por_cliente`. Si entrego, la venta deja de figurar sin entrega.
 
 ### Despacho forzado (destrabar un producto atascado)
 En un despacho normal la espiral gira hasta que el sensor infrarrojo detecta el producto, o hasta

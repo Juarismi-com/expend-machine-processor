@@ -1,9 +1,10 @@
 from env import BANCARD_API_URL, APP_PLATFORM, MODO_RELES
 import requests
 import logging
+import threading
 import time
 from services import stock_service, venta_local_service, evento_service, voucher_service
-from services.venta_local_service import VentaError
+from services.venta_local_service import VentaError, NOTA_SIN_ENTREGA, MOTIVO_SENSOR
 from services.stock_sync_service import request_sync
 from services.despacho_config import SENSOR_CAIDA, segundos_despacho
 
@@ -24,6 +25,9 @@ BANCARD_LENTO_SEGUNDOS = 60
 # vio, cada reintento entrega otro producto.
 DESPACHO_REINTENTOS = 1
 DESPACHO_PAUSA_REINTENTO_SEGUNDOS = 1
+# Un solo giro a la vez: el reintento pedido por el cliente no puede cruzarse con
+# el despacho de otra venta (al terminar cada giro se liberan todos los pines)
+_motor_lock = threading.Lock()
 
 if (APP_PLATFORM == "raspberry"):
     from services.slot_service import activar_espiral_en_low, activar_espilar_en_high, sensor_tapado
@@ -50,10 +54,11 @@ def _activar_rele(fila, columna):
     segundos = segundos_despacho()
     logger.info("Activando relé: fila=%s columna=%s modo=%s segundos=%s sensor=%s",
                 fila, columna, MODO_RELES, segundos, SENSOR_CAIDA)
-    if MODO_RELES == 1:
-        resultado = activar_espilar_en_high(fila, columna, segundos)
-    else:
-        resultado = activar_espiral_en_low(fila, columna, segundos)
+    with _motor_lock:
+        if MODO_RELES == 1:
+            resultado = activar_espilar_en_high(fila, columna, segundos)
+        else:
+            resultado = activar_espiral_en_low(fila, columna, segundos)
     logger.info("Relé activado: fila=%s columna=%s resultado=%s", fila, columna, resultado)
     return resultado
 
@@ -61,7 +66,8 @@ def _sensor_tapado():
     """True si el sensor de caida esta tapado con la espiral quieta. False fuera de la raspberry."""
     if APP_PLATFORM != "raspberry":
         return False
-    return sensor_tapado(MODO_RELES == 1)
+    with _motor_lock:
+        return sensor_tapado(MODO_RELES == 1)
 
 def _despachar(fila, columna, slot_num, vending_id=None):
     """Despacha el producto ya cobrado.
@@ -139,7 +145,7 @@ def _despachar(fila, columna, slot_num, vending_id=None):
     # El motor giro pero el sensor no vio caer el producto (atascado, o el
     # sensor no lo detecto)
     logger.warning("Sensor no detecto la caida (slot_num=%s reintentos=%s): %s", slot_num, reintentos, resultado)
-    motivo = "El sensor no detecto la caida del producto"
+    motivo = MOTIVO_SENSOR
     if reintentos:
         motivo += f" (tras {reintentos} reintento{'s' if reintentos > 1 else ''})"
     elif motivo_sin_reintento:
@@ -295,7 +301,7 @@ def confirm_vending_card(vending_id, metodo_pago="TARJETA", codigo_voucher=None)
     despacho = _despachar(slot['fila'], slot['columna'], venta['slot_num'], vending_id)
     # la venta queda aceptada (el pago ya se cobro); si no se confirmo la
     # entrega queda anotado para revisarla o devolver el dinero
-    notas = None if despacho["entregado"] else f"COBRADA SIN ENTREGA CONFIRMADA: {despacho['motivo']}"
+    notas = None if despacho["entregado"] else f"{NOTA_SIN_ENTREGA}: {despacho['motivo']}"
     if not despacho["entregado"]:
         evento_service.registrar("DESPACHO_ERROR", notas, venta_id=vending_id,
                                  detalle={"slot_num": venta['slot_num'], "fila": slot['fila'],
@@ -377,22 +383,68 @@ def _cobrar_tarjeta(vending_id, monto):
 def reportar_no_recibido(vending_id):
     """El cliente avisa desde la pantalla que no recibio el producto de una venta cobrada.
 
-    Queda como evento NO_RECIBIDO (se sube a la api y cuenta como traba). No devuelve
-    dinero ni cambia la venta: es el aviso para revisar el slot y contactar al cliente.
-    Un solo aviso por venta. Retorna (body, status).
+    Queda como evento NO_RECIBIDO (se sube a la api y cuenta como traba), uno por venta.
+    Ademas, si el sensor no vio caer el producto, es la ultima venta y no pasaron mas de
+    REINTENTO_CLIENTE_SEGUNDOS desde el pago, gira la espiral una vez mas (una sola vez
+    por venta). No devuelve dinero. Retorna (body, status); body["reintento"] es
+    {"realizado": bool, "entregado": bool}.
     """
     venta = venta_local_service.get_venta(vending_id)
     if venta is None:
         return {"message": "Venta no encontrada"}, 404
     if venta["estado"] != "A":
         return {"message": "La venta no fue cobrada"}, 409
-    if evento_service.existe("NO_RECIBIDO", vending_id):
-        return {"registrado": True, "ya_registrado": True}, 200
 
-    evento_service.registrar(
-        "NO_RECIBIDO", "El cliente indico en la pantalla que no recibio el producto",
-        nivel="WARNING", venta_id=vending_id,
-        detalle={"slot_num": venta["slot_num"], "metodo_pago": venta.get("metodo_pago"),
-                 "sin_sensor": not SENSOR_CAIDA, "notas": venta.get("notas")})
+    ya_registrado = evento_service.existe("NO_RECIBIDO", vending_id)
+    if not ya_registrado:
+        evento_service.registrar(
+            "NO_RECIBIDO", "El cliente indico en la pantalla que no recibio el producto",
+            nivel="WARNING", venta_id=vending_id,
+            detalle={"slot_num": venta["slot_num"], "metodo_pago": venta.get("metodo_pago"),
+                     "sin_sensor": not SENSOR_CAIDA, "notas": venta.get("notas")})
+
+    reintento = _reintentar_por_cliente(venta)
     request_sync()
-    return {"registrado": True, "ya_registrado": False}, 200
+    return {"registrado": True, "ya_registrado": ya_registrado, "reintento": reintento}, 200
+
+
+def _reintentar_por_cliente(venta):
+    """Giro extra pedido por el cliente. No descuenta stock: ya se desconto en la venta."""
+    no_realizado = {"realizado": False, "entregado": False}
+    vending_id, slot_num = venta["id"], venta["slot_num"]
+    if not SENSOR_CAIDA or not venta_local_service.puede_reintentar_cliente(vending_id):
+        return no_realizado
+
+    slot = stock_service.get_slot(slot_num)
+    if slot is None or slot["fila"] is None or slot["columna"] is None:
+        return no_realizado
+    try:
+        if _sensor_tapado():
+            # algo quedo delante del sensor: girar puede entregar un segundo producto
+            logger.warning("Reintento del cliente omitido, sensor tapado (vending_id=%s)", vending_id)
+            return no_realizado
+    except Exception:
+        logger.exception("No se pudo leer el sensor para el reintento del cliente (vending_id=%s)", vending_id)
+        return no_realizado
+
+    if not venta_local_service.tomar_reintento_cliente(vending_id):
+        return no_realizado
+
+    logger.warning("Reintento pedido por el cliente (vending_id=%s slot_num=%s)", vending_id, slot_num)
+    try:
+        resultado = _activar_rele(slot["fila"], slot["columna"])
+    except Exception as e:
+        logger.exception("Error al activar relé en el reintento del cliente (vending_id=%s)", vending_id)
+        resultado = {"detectado": False, "error": str(e)}
+
+    entregado = _entregado(resultado)
+    evento_service.registrar(
+        "DESPACHO_REINTENTO",
+        f"Reintento pedido por el cliente: {'entregado' if entregado else 'sin entrega'}",
+        nivel="WARNING" if entregado else "ERROR", venta_id=vending_id,
+        detalle={"slot_num": slot_num, "fila": slot["fila"], "columna": slot["columna"],
+                 "reintentos": 1, "intentos": [resultado], "pedido_por_cliente": True})
+    if entregado:
+        # sin NOTA_SIN_ENTREGA la api pasa la venta a entregada
+        venta_local_service.finalizar_venta(vending_id, "A", notas="Entregada en el reintento pedido por el cliente")
+    return {"realizado": True, "entregado": entregado}

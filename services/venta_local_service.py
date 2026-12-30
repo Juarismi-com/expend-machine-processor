@@ -5,6 +5,11 @@ from services import stock_service
 
 SIN_STOCK_MESSAGE = "No se dispone de stock para este slot"
 NOW_UTC = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
+# Tiempo desde que se concreto el pago para que el cliente pueda pedir otro giro
+REINTENTO_CLIENTE_SEGUNDOS = 3 * 60
+# Nota de una venta cobrada en la que el motor giro y el sensor no vio caer nada
+NOTA_SIN_ENTREGA = "COBRADA SIN ENTREGA CONFIRMADA"
+MOTIVO_SENSOR = "El sensor no detecto la caida del producto"
 
 
 class VentaError(Exception):
@@ -90,6 +95,36 @@ def finalizar_venta(venta_id, estado, metodo_pago=None, notas=None):
             (estado, metodo_pago, notas, venta_id),
         )
     return get_venta(venta_id)
+
+
+# Condiciones para que el cliente pueda pedir otro giro: cobrada, el sensor no vio
+# caer el producto, dentro del plazo, sin usar, y ninguna venta posterior cobrada
+# o en curso (el producto que cae tiene que ser el del ultimo cliente).
+_REINTENTO_CLIENTE_WHERE = f"""
+    id = :id AND estado = 'A' AND reintento_cliente IS NULL
+    AND notas LIKE '{NOTA_SIN_ENTREGA}: {MOTIVO_SENSOR}%'
+    AND CAST(strftime('%s', 'now') AS INTEGER) - CAST(strftime('%s', fecha_actualizacion) AS INTEGER)
+        BETWEEN 0 AND {REINTENTO_CLIENTE_SEGUNDOS}
+    AND NOT EXISTS (SELECT 1 FROM ventas_locales v
+                    WHERE v.id > ventas_locales.id AND v.estado IN ('A', 'E'))"""
+
+
+def puede_reintentar_cliente(venta_id):
+    with closing(connect()) as conn:
+        row = conn.execute(
+            f"SELECT 1 FROM ventas_locales WHERE {_REINTENTO_CLIENTE_WHERE}", {"id": venta_id}
+        ).fetchone()
+    return row is not None
+
+
+def tomar_reintento_cliente(venta_id):
+    """Usa el unico giro extra de la venta. Atomico: dos toques no giran dos veces."""
+    with closing(connect()) as conn, conn:
+        cur = conn.execute(
+            f"UPDATE ventas_locales SET reintento_cliente = {NOW_UTC} WHERE {_REINTENTO_CLIENTE_WHERE}",
+            {"id": venta_id},
+        )
+    return cur.rowcount == 1
 
 
 def list_ventas(limit=50):
